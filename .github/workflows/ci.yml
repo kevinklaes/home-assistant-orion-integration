@@ -11,7 +11,8 @@ jobs:
       contents: read
     uses: kevinklaes/shared-actions/.github/workflows/python-ci.yml@v1.4.0
     with:
-      runs-on: ${{ vars.CI_RUNS_ON || '"ubuntu-slim"' }}
+      # Forgejo runner class: small (repo var CI_RUNS_ON)
+      runs-on: ${{ vars.CI_RUNS_ON || '["small"]' }}
       installer: uv
       python-version: "3.13"
       lint-command: >-
