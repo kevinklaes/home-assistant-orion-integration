@@ -9,7 +9,7 @@ jobs:
   python-ci:
     permissions:
       contents: read
-    uses: kevinklaes/shared-actions/.github/workflows/python-ci.yml@v1.1.0
+    uses: kevinklaes/shared-actions/.github/workflows/python-ci.yml@v1.4.0
     with:
       runs-on: ${{ vars.CI_RUNS_ON || '"ubuntu-slim"' }}
       installer: uv
