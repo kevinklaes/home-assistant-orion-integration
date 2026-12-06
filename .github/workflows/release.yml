@@ -14,7 +14,8 @@ jobs:
     # Creates a GitHub Release (the HACS source) with gh, so it runs on GitHub
     # only; on Forgejo the job is skipped.
     if: github.server_url == 'https://github.com'
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    # Runner class: small (repo var CI_RUNS_ON; on GitHub set it to a hosted label)
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["small"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
