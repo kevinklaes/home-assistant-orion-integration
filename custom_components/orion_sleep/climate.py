@@ -1,8 +1,7 @@
-"""Climate platform for Orion Sleep."""
+"""Climate platform for Orion Sleep: one entity per bed zone."""
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from homeassistant.components.climate import (
@@ -16,11 +15,10 @@ from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from . import parsing
 from .const import CONF_ZONE_LEFT, DEFAULT_ZONE_LEFT
 from .coordinator import OrionDataUpdateCoordinator
 from .entity import OrionBaseEntity
-
-_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -28,7 +26,7 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Orion Sleep climate entities — one per zone per device."""
+    """Set up Orion Sleep climate entities: one per zone per device."""
     coordinator: OrionDataUpdateCoordinator = entry.runtime_data
 
     zone_left = entry.options.get(CONF_ZONE_LEFT, DEFAULT_ZONE_LEFT)
@@ -50,11 +48,12 @@ async def async_setup_entry(
 
 
 class OrionZoneClimate(OrionBaseEntity, ClimateEntity):
-    """Climate entity for a single Orion Sleep zone (zone_a or zone_b).
+    """Climate entity for one zone (``zone_a`` or ``zone_b``).
 
-    Current temperature comes from insights sessions filtered by zone_id.
-    Target temperature and on/off state come from the per-zone live snapshot.
-    set_temperature and hvac_mode changes call the per-zone PUT endpoint.
+    Target temperature and on/off come from the live state's ``zones[]``;
+    the current temperature is the measured ``status.zones[].temp``. Writes
+    use ``PUT /v1/devices/{device_id}/zones/{zone_id}`` and store the
+    answer's ``zones[]`` at once (no wait for the next poll).
     """
 
     _attr_hvac_modes = [HVACMode.HEAT_COOL, HVACMode.OFF]
@@ -64,6 +63,7 @@ class OrionZoneClimate(OrionBaseEntity, ClimateEntity):
         | ClimateEntityFeature.TURN_OFF
     )
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_target_temperature_step = 0.5
     _enable_turn_on_off_backwards_compat = False
 
     def __init__(
@@ -75,98 +75,79 @@ class OrionZoneClimate(OrionBaseEntity, ClimateEntity):
         side: str,
     ) -> None:
         super().__init__(coordinator, device_id)
-        self._device = device
         self._zone_id = zone_id
-        self._side = side
-
         self._attr_unique_id = f"{device_id}_{zone_id}_climate"
         self._attr_translation_key = f"bed_climate_{side}"
+        low, high = parsing.temperature_range(device)
+        self._attr_min_temp = float(low)
+        self._attr_max_temp = float(high)
 
-        temp_range = device.get("temperature_range", {})
-        self._attr_min_temp = float(temp_range.get("min", 10))
-        self._attr_max_temp = float(temp_range.get("max", 45))
-        self._attr_target_temperature_step = 0.5
-
-    def _zone_live(self) -> dict | None:
-        return self.coordinator.get_zone_live(self._device_id, self._zone_id)
+    def _setpoint(self) -> dict | None:
+        return self.coordinator.zone_setpoint(self._device_id, self._zone_id)
 
     @property
     def current_temperature(self) -> float | None:
-        """Return the current measured bed temperature from the live WS snapshot.
-
-        Reads ``status.zones[].temp`` (what the hardware actually measures)
-        rather than the insights session data, which can be hours old.
-        """
-        zone = self.coordinator.get_zone_measured(self._device_id, self._zone_id)
-        if zone is None:
-            return None
-        temp = zone.get("temp")
+        """Measured bed temperature (``status.zones[].temp``)."""
+        measured = self.coordinator.zone_measured(self._device_id, self._zone_id)
+        temp = measured.get("temp") if measured else None
         return float(temp) if temp is not None else None
 
     @property
     def target_temperature(self) -> float | None:
-        """Return the zone's active target temperature from the live snapshot."""
-        zone = self._zone_live()
-        if zone is None:
-            return None
-        temp = zone.get("temp")
+        """Zone setpoint (``zones[].temp``)."""
+        zone = self._setpoint()
+        temp = zone.get("temp") if zone else None
         return float(temp) if temp is not None else None
 
     @property
-    def hvac_mode(self) -> HVACMode:
-        """Return HEAT_COOL if this zone is powered on, OFF otherwise."""
-        zone = self._zone_live()
-        if zone is None:
-            return HVACMode.OFF
-        return HVACMode.HEAT_COOL if zone.get("on") else HVACMode.OFF
+    def hvac_mode(self) -> HVACMode | None:
+        """``HEAT_COOL`` when the zone is on, ``OFF`` when off."""
+        zone = self._setpoint()
+        if zone is None or zone.get("on") is None:
+            return None
+        return HVACMode.HEAT_COOL if zone["on"] else HVACMode.OFF
 
     @property
     def hvac_action(self) -> HVACAction | None:
-        """Return the zone's current action based on its thermal state."""
-        zone = self._zone_live()
-        if not zone or not zone.get("on"):
+        """From ``status.zones[].thermal_state`` when the hub reports it."""
+        zone = self._setpoint()
+        if zone is not None and zone.get("on") is False:
             return HVACAction.OFF
-        measured = self.coordinator.get_zone_measured(self._device_id, self._zone_id)
-        state = (measured or {}).get("thermal_state")
+        state = self.coordinator.zone_thermal_state(self._device_id, self._zone_id)
         if state is None:
             return None
-        if "heat" in state.lower():
+        lowered = state.lower()
+        if "heat" in lowered:
             return HVACAction.HEATING
-        if "cool" in state.lower():
+        if "cool" in lowered:
             return HVACAction.COOLING
         return HVACAction.IDLE
 
-    async def async_set_temperature(self, **kwargs: Any) -> None:
-        """Set target temperature for this zone.
+    async def _set_zone(
+        self, action: str, on: bool | None = None, temp: float | None = None
+    ) -> None:
+        client = self.coordinator.api_client
+        answer = await self.coordinator.async_write(
+            action,
+            lambda: client.set_zone(self._device_id, self._zone_id, on=on, temp=temp),
+        )
+        await self.coordinator.async_apply_zones(self._device_id, answer)
 
-        Also turns the zone on if it is currently off, which is the standard
-        HA expectation when a user sets a temperature on an off climate entity.
-        """
+    async def async_set_temperature(self, **kwargs: Any) -> None:
+        """Set the zone setpoint; an off zone is turned on in the same call."""
         temp = kwargs.get(ATTR_TEMPERATURE)
         if temp is None:
             return
-        serial = self._get_device().get("serial_number")
-        if not serial:
-            _LOGGER.error("No serial_number for device %s", self._device_id)
-            return
-        zone_live = self._zone_live()
-        turn_on = zone_live is None or not zone_live.get("on")
-        await self.coordinator.api_client.update_live_device_zone(
-            serial, self._zone_id, on=True if turn_on else None, temp=temp
-        )
-        await self.coordinator.async_request_refresh()
+        zone = self._setpoint()
+        turn_on = True if zone is None or not zone.get("on") else None
+        await self._set_zone("Set bed temperature", on=turn_on, temp=float(temp))
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
-        """Set HVAC mode by toggling this zone's power state."""
-        serial = self._get_device().get("serial_number")
-        if not serial:
-            _LOGGER.error("No serial_number for device %s", self._device_id)
-            return
+        """Turn the zone on (``HEAT_COOL``) or off (``OFF``)."""
         on = hvac_mode == HVACMode.HEAT_COOL
-        await self.coordinator.api_client.update_live_device_zone(
-            serial, self._zone_id, on=on
+        await self._set_zone(
+            "Turn bed zone on" if on else "Turn bed zone off", on=on
         )
-        await self.coordinator.async_request_refresh()
 
     async def async_turn_on(self) -> None:
         """Turn on this zone."""

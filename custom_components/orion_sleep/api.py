@@ -1,537 +1,305 @@
-"""Async API client for Orion Sleep."""
+"""Async client for Orion's official API (https://docs.orionsleep.com).
+
+One personal API key (``os_…``), sent as ``Authorization: Bearer``; no
+tokens, no refresh. Every method maps to exactly one documented ``/v1``
+operation and returns the decoded JSON body as sent (top level, no envelope).
+Errors are classified by ``api_errors.classify_error`` from the status code
+and the official ``error.code``; ``error.message`` is never read.
+
+Exception messages hold the method, the path and the error code only, never
+the key, a header or a response body. Query parameters carry only ids, dates
+and numbers.
+"""
 
 from __future__ import annotations
 
-import logging
-import time
-from datetime import date, timedelta
-from typing import Any, Callable
+import asyncio
+import json
+from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
-from .const import API_BASE_URL
-
-_LOGGER = logging.getLogger(__name__)
+from .api_errors import KIND_AUTH, KIND_RATE_LIMITED, classify_error
+from .const import API_BASE_URL, REQUEST_TIMEOUT_SECONDS
 
 
 class OrionApiError(Exception):
-    """General API error."""
-
-
-class OrionAuthError(OrionApiError):
-    """Authentication failure (401 / invalid tokens)."""
-
-
-class OrionConnectionError(OrionApiError):
-    """Network / connection error."""
-
-
-class OrionApiClient:
-    """Async API client for Orion Sleep."""
+    """A request failed. ``code`` is the official ``error.code``, if any."""
 
     def __init__(
         self,
-        session: aiohttp.ClientSession,
-        access_token: str | None = None,
-        refresh_token: str | None = None,
-        expires_at: float = 0,
+        code: str | None = None,
+        status: int | None = None,
         *,
-        is_api_key: bool = False,
+        method: str | None = None,
+        path: str | None = None,
     ) -> None:
+        self.code = code
+        self.status = status
+        self.method = method
+        self.path = path
+        super().__init__(self._describe())
+
+    def _describe(self) -> str:
+        where = " ".join(part for part in (self.method, self.path) if part)
+        detail = ", ".join(
+            part
+            for part in (
+                str(self.status) if self.status is not None else None,
+                self.code,
+            )
+            if part
+        )
+        text = where or "Orion API request"
+        return f"{text} failed ({detail})" if detail else f"{text} failed"
+
+
+class OrionAuthError(OrionApiError):
+    """The API key is missing, unknown, revoked or expired (401)."""
+
+
+class OrionConnectionError(OrionApiError):
+    """Network failure or timeout; no answer from the API."""
+
+
+class OrionRateLimitError(OrionApiError):
+    """429 ``rate_limited``: wait ``retry_after`` seconds before any request."""
+
+    def __init__(
+        self,
+        retry_after: int,
+        code: str | None = "rate_limited",
+        status: int | None = 429,
+        *,
+        method: str | None = None,
+        path: str | None = None,
+    ) -> None:
+        self.retry_after = retry_after
+        super().__init__(code, status, method=method, path=path)
+
+    def _describe(self) -> str:
+        return f"{super()._describe()}; retry after {self.retry_after} s"
+
+
+def _segment(value: str) -> str:
+    """One path segment, percent-encoded (ids never contain ``/``)."""
+    return quote(str(value), safe="")
+
+
+def _params(**values: Any) -> dict[str, str]:
+    """Query parameters with ``None`` dropped and every value as a string."""
+    result: dict[str, str] = {}
+    for key, value in values.items():
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            result[key] = "true" if value else "false"
+        else:
+            result[key] = str(value)
+    return result
+
+
+class OrionApiClient:
+    """Thin client for the eleven official operations the integration uses."""
+
+    def __init__(self, session: aiohttp.ClientSession, api_key: str) -> None:
         self._session = session
-        self._access_token = access_token
-        self._refresh_token = refresh_token
-        self._expires_at = expires_at
-        # When True, ``access_token`` holds a long-lived Orion API key rather
-        # than a short-lived OTP JWT. API keys never expire and have no refresh
-        # token, so ``ensure_valid_token``/``_refresh_tokens`` become no-ops /
-        # hard failures. The key is still sent as ``Authorization: Bearer``
-        # (verified against the live API) and as the WS ``token=`` param, so no
-        # other code path needs to special-case it.
-        self._is_api_key = is_api_key
-        self._token_refresh_callback: Callable[[str, str, float], None] | None = None
+        self._api_key = api_key
+        self._timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
 
-    def set_token_refresh_callback(
-        self, callback: Callable[[str, str, float], None]
-    ) -> None:
-        """Register callback invoked when tokens are refreshed."""
-        self._token_refresh_callback = callback
+    def __repr__(self) -> str:  # never show the key
+        return "OrionApiClient()"
 
-    # ── Internal helpers ──────────────────────────────────────────────
-
-    def _url(self, path: str) -> str:
-        return f"{API_BASE_URL}{path}"
-
-    def _headers(self, with_auth: bool = True) -> dict[str, str]:
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if with_auth and self._access_token:
-            headers["Authorization"] = f"Bearer {self._access_token}"
-        return headers
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._api_key}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
 
     async def _request(
         self,
         method: str,
         path: str,
-        *,
-        with_auth: bool = True,
-        json_data: dict | None = None,
-        params: dict | None = None,
-    ) -> Any:
-        """Make an HTTP request and return parsed JSON."""
-        url = self._url(path)
-        headers = self._headers(with_auth=with_auth)
-
+        params: dict[str, str] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Send one request and return the decoded JSON object."""
         try:
             async with self._session.request(
-                method, url, headers=headers, json=json_data, params=params
+                method,
+                f"{API_BASE_URL}{path}",
+                headers=self._headers(),
+                params=params or None,
+                json=json_body,
+                timeout=self._timeout,
             ) as resp:
-                if resp.status == 401:
-                    body = await resp.text()
-                    raise OrionAuthError(f"Authentication failed: {resp.status} {body}")
-                if not resp.ok:
-                    body = await resp.text()
-                    raise OrionApiError(
-                        f"API error on {method} {path}: {resp.status} {resp.reason} - {body}"
-                    )
-                if resp.content_length == 0:
-                    return {}
-                return await resp.json()
-        except aiohttp.ClientError as err:
-            raise OrionConnectionError(
-                f"Connection error for {method} {path}: {err}"
+                raw = await resp.read()
+                status = resp.status
+                headers = resp.headers
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            # The error text may hold the URL (never the key), but keep the
+            # message to method + path like every other error.
+            raise OrionConnectionError(method=method, path=path) from err
+
+        if status >= 400:
+            info = classify_error(status, raw, headers)
+            if info.kind == KIND_AUTH:
+                raise OrionAuthError(info.code, status, method=method, path=path)
+            if info.kind == KIND_RATE_LIMITED:
+                raise OrionRateLimitError(
+                    info.retry_after or 60,
+                    info.code or "rate_limited",
+                    status,
+                    method=method,
+                    path=path,
+                )
+            raise OrionApiError(info.code, status, method=method, path=path)
+
+        if not raw or not raw.strip():
+            return {}
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as err:
+            raise OrionApiError(
+                "invalid_response", status, method=method, path=path
             ) from err
+        if not isinstance(body, dict):
+            raise OrionApiError("invalid_response", status, method=method, path=path)
+        return body
 
-    # ── Auth methods (used by config_flow, no bearer token needed) ────
+    # ── Devices ───────────────────────────────────────────────────────
 
-    async def request_auth_code(
-        self, email: str | None = None, phone: str | None = None
-    ) -> bool:
-        """POST /v1/auth/code — send a verification code."""
-        body: dict[str, str] = {}
-        if email:
-            body["email"] = email
-        if phone:
-            body["phone"] = phone
+    async def list_devices(self) -> dict[str, Any]:
+        """``GET /v1/devices``: ``{devices[...], shared_with[...]}``."""
+        return await self._request("GET", "/v1/devices")
 
-        data = await self._request(
-            "POST", "/v1/auth/code", with_auth=False, json_data=body
-        )
-        return data.get("success", False)
+    async def get_device_state(self, device_id: str) -> dict[str, Any]:
+        """``GET /v1/devices/{device_id}``: live state (zones, settings, status)."""
+        return await self._request("GET", f"/v1/devices/{_segment(device_id)}")
 
-    @staticmethod
-    def _extract_tokens(data: dict) -> dict | None:
-        """Extract normalised token dict from any known response shape.
+    async def set_zones(
+        self, device_id: str, zones: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """``PUT /v1/devices/{device_id}/zones``: several zones in one call.
 
-        Handles three formats:
-        1. Nested snake_case (live-verified): {"response": {"session": {"access_token": ...}}}
-        2. Flat camelCase (current spec/bytecode): {"accessToken": ..., "refreshToken": ...}
-        3. Flat snake_case (legacy flat): {"access_token": ..., "refresh_token": ...}
-
-        Returns {"access_token", "refresh_token", "expires_at"} or None.
+        Each zone is ``{id, on?, temp?}``. Answers ``{success, zones[...]}``
+        with every zone after the change.
         """
-        # 1. Nested snake_case: response.session.access_token
-        nested = (data.get("response") or {}).get("session")
-        if isinstance(nested, dict) and "access_token" in nested:
-            return {
-                "access_token": nested["access_token"],
-                "refresh_token": nested.get("refresh_token", ""),
-                "expires_at": nested.get("expires_at", 0),
-            }
-
-        # 2. Flat camelCase: accessToken / refreshToken
-        if "accessToken" in data:
-            return {
-                "access_token": data["accessToken"],
-                "refresh_token": data.get("refreshToken", ""),
-                "expires_at": data.get("expiresAt", data.get("expires_at", 0)),
-            }
-
-        # 3. Flat snake_case: access_token / refresh_token
-        if "access_token" in data:
-            return {
-                "access_token": data["access_token"],
-                "refresh_token": data.get("refresh_token", ""),
-                "expires_at": data.get("expires_at", 0),
-            }
-
-        return None
-
-    async def verify_auth_code(
-        self,
-        code: str,
-        email: str | None = None,
-        phone: str | None = None,
-    ) -> dict:
-        """Verify a code and return normalised session tokens.
-
-        Tries POST /v1/auth/do first (current spec), then falls back to
-        POST /v1/auth/verify (legacy, verified against live API).
-
-        Returns: {"access_token": ..., "refresh_token": ..., "expires_at": ...}
-        """
-        body: dict[str, str] = {"code": code}
-        if email:
-            body["email"] = email
-        if phone:
-            body["phone"] = phone
-
-        last_err: Exception | None = None
-        for path in ("/v1/auth/do", "/v1/auth/verify"):
-            _LOGGER.debug("Orion auth: trying %s", path)
-            try:
-                data = await self._request(
-                    "POST", path, with_auth=False, json_data=body
-                )
-                tokens = self._extract_tokens(data)
-                if tokens:
-                    _LOGGER.debug("Orion auth: succeeded via %s", path)
-                    return tokens
-                # Got 200 but unrecognised shape — try the next endpoint.
-                _LOGGER.debug(
-                    "Orion auth: %s returned 200 but unrecognised shape (keys: %s); trying next",
-                    path,
-                    list(data.keys()),
-                )
-                last_err = OrionAuthError(
-                    f"Unexpected auth response shape from {path}: {data}"
-                )
-            except OrionAuthError:
-                raise
-            except OrionApiError as err:
-                # Non-auth API error (e.g. 404 endpoint gone) — try next.
-                _LOGGER.debug("Orion auth: %s failed (%s); trying next endpoint", path, err)
-                last_err = err
-
-        raise OrionAuthError(
-            f"Could not complete auth via any known endpoint: {last_err}"
-        )
-
-    # ── Token management ──────────────────────────────────────────────
-
-    def _token_expired(self, margin_seconds: int = 60) -> bool:
-        """Return True if the access token is expired or about to expire."""
-        return time.time() + margin_seconds >= self._expires_at
-
-    async def ensure_valid_token(self) -> None:
-        """Refresh the access token if it is expired or about to expire."""
-        if self._is_api_key:
-            # API keys are long-lived and have no refresh flow. A revoked key
-            # surfaces as a 401 on the next request (-> OrionAuthError), which
-            # the coordinator turns into ConfigEntryAuthFailed / re-auth.
-            return
-        if not self._token_expired():
-            return
-        await self._refresh_tokens()
-
-    async def _refresh_tokens(self) -> None:
-        """POST /v1/auth/refresh — refresh the access token.
-
-        Sends both refreshToken (current spec) and refresh_token (legacy)
-        so the request works regardless of which key the live API requires.
-        Response is parsed by _extract_tokens which handles all known shapes.
-        """
-        if self._is_api_key:
-            # Should never be reached (ensure_valid_token short-circuits), but
-            # the WS 401 path calls this directly — fail loudly rather than
-            # attempting a refresh that cannot work for an API key.
-            raise OrionAuthError("API keys cannot be refreshed")
-        if not self._refresh_token:
-            raise OrionAuthError("No refresh token available")
-
-        _LOGGER.debug("Orion: refreshing access token")
-        data = await self._request(
-            "POST",
-            "/v1/auth/refresh",
-            with_auth=False,
-            json_data={
-                "refreshToken": self._refresh_token,
-                "refresh_token": self._refresh_token,
-            },
-        )
-
-        tokens = self._extract_tokens(data)
-        if not tokens:
-            _LOGGER.warning(
-                "Orion token refresh: response did not contain recognised token fields "
-                "(top-level keys: %s) — re-authentication is likely required",
-                list(data.keys()),
-            )
-            raise OrionAuthError(f"Unexpected refresh response shape: {data}")
-
-        self._access_token = tokens["access_token"]
-        self._refresh_token = tokens["refresh_token"]
-        self._expires_at = tokens.get("expires_at", 0)
-        _LOGGER.debug("Orion: token refreshed successfully")
-
-        if self._token_refresh_callback:
-            self._token_refresh_callback(
-                self._access_token, self._refresh_token, self._expires_at
-            )
-
-    # ── Data fetchers (all require valid token) ───────────────────────
-
-    async def get_current_user(self) -> dict:
-        """GET /v1/auth/me — current user profile.
-
-        Returns: {"id": ..., "email": ..., "name": ..., ...}
-        (unwrapped from response.response)
-        """
-        await self.ensure_valid_token()
-        data = await self._request("GET", "/v1/auth/me")
-        # Real shape: {"response": {user fields}, "success": true}
-        return data.get("response", data)
-
-    async def list_devices(self) -> list[dict]:
-        """GET /v1/devices — list user's Orion devices.
-
-        Real shape: {"response": {"devices": [...], "shared_with": [...]}, "success": true}
-        Each device has: id, serial_number, name, model, type, capabilities,
-        temperature_range, temperature_scale, zones, orientation, timezone,
-        permissions, default_zone_id, shared_with
-        """
-        await self.ensure_valid_token()
-        data = await self._request("GET", "/v1/devices")
-        response = data.get("response", data)
-        if isinstance(response, dict):
-            return response.get("devices", [])
-        if isinstance(response, list):
-            return response
-        return []
-
-    async def get_sleep_schedules(self) -> dict:
-        """GET /v1/sleep-schedules — sleep schedule configuration.
-
-        Real shape: {"response": {"schedules": {<user_id>: [...]},
-        "today_sleep_schedule": {<user_id>: {...}},
-        "recommendations": {<user_id>: [...]}}, "success": true}
-        """
-        await self.ensure_valid_token()
-        data = await self._request("GET", "/v1/sleep-schedules")
-        return data.get("response", data)
-
-    async def get_insights(self, days: int = 7) -> dict:
-        """GET /v2/insights — sleep insights for date range.
-
-        Real shape: {"user_id": "...", "data": {"YYYY-MM-DD": {date, score,
-        sessions: [{session_id, zone_id, is_in_progress, sleep_summary,
-        heart_rate, breath_rate, hrv, temperature, movement, ...}]}},
-        "overview": {"YYYY-MM-DD": {"score": N}}}
-        Note: NOT wrapped in "response" key.
-        """
-        await self.ensure_valid_token()
-        today = date.today()
-        params = {
-            "from": (today - timedelta(days=days)).isoformat(),
-            "to": today.isoformat(),
-        }
-        return await self._request("GET", "/v2/insights", params=params)
-
-    async def get_insights_v3(self) -> dict:
-        """GET /v3/insights — pre-aggregated day/week/month trend insights.
-
-        Real shape: {user_id, has_subscription, bundle, timezone,
-        data_availability: {earliest_date, latest_date, latest_insight_date},
-        granularities: {day, week, month}}, each granularity a
-        {range, data: {period_key: {..., metrics}}} map. `metrics` always has
-        8 keys: sleep_duration, body_movements, breathing_disturbances,
-        consistency, sleep_debt, hrv, heart_rate, breath_rate.
-        Note: NOT wrapped in "response" key. `from`/`to` params were probed
-        and did not change the returned window, so this call takes none.
-
-        This is the same auth/client path used for every other endpoint
-        (including /v2/insights, which is already polled successfully for
-        both the primary and partner accounts) — no account-type
-        special-casing is expected server-side.
-        """
-        await self.ensure_valid_token()
-        return await self._request("GET", "/v3/insights")
-
-    # ── Actions ───────────────────────────────────────────────────────
-
-    async def set_temperature(
-        self, device_id: str, temperature: float, zone_id: str | None = None
-    ) -> dict:
-        """PUT /v1/sleep-configurations/temperature — set target temperature.
-
-        NOTE: The exact request body format for this endpoint has not been
-        verified against the live API. The OpenAPI spec suggests deviceId +
-        temperature + side, but the real API may differ.
-        """
-        await self.ensure_valid_token()
-        body: dict[str, Any] = {
-            "deviceId": device_id,
-            "temperature": temperature,
-        }
-        if zone_id:
-            body["zone_id"] = zone_id
-        return await self._request(
-            "PUT", "/v1/sleep-configurations/temperature", json_data=body
-        )
-
-    async def set_user_away(self, user_id: str, is_away: bool) -> dict:
-        """POST /v1/sleep-configurations/user-away — toggle away/presence.
-
-        is_away=True marks the user as away (presence override that also
-        powers the mattress down); is_away=False marks present.
-
-        NOTE: For direct power control, prefer `update_live_device_zones`
-        (PUT /v1/devices/{id}/live) — it's the canonical power primitive
-        per the OpenAPI spec. `set_user_away` is a presence/schedule
-        override that happens to power the device down.
-
-        The response returns the updated device list. When away, zones
-        lose their user assignment; when present, users are re-assigned.
-        """
-        await self.ensure_valid_token()
-        return await self._request(
-            "POST",
-            "/v1/sleep-configurations/user-away",
-            json_data={"user_id": user_id, "is_away": is_away},
-        )
-
-    # ── Device live / metadata / action endpoints ─────────────────────
-
-    async def get_live_device(self, device_serial: str) -> dict:
-        """GET /v1/devices/{serial_number}/live — live runtime snapshot.
-
-        Returns the per-device live state: zone on/off + temp, network,
-        firmware, sensors, etc. Path uses `serial_number`, NOT the UUID.
-        Response shape: {"response": {"serial_number", "zones": [{"id",
-        "temp", "on"}, ...], "status": {...}, ...}, "success": true}.
-        """
-        await self.ensure_valid_token()
-        data = await self._request("GET", f"/v1/devices/{device_serial}/live")
-        return data.get("response", data)
-
-    async def update_device(self, device_id: str, **fields: Any) -> dict:
-        """PUT /v1/devices/{deviceId} — update device metadata.
-
-        Accepts any subset of: name, orientation ("left"/"right"),
-        timezone (IANA). Does NOT control power or temperature.
-        """
-        await self.ensure_valid_token()
-        return await self._request("PUT", f"/v1/devices/{device_id}", json_data=fields)
-
-    async def update_live_device_zones(
-        self, device_serial: str, zones: list[dict]
-    ) -> dict:
-        """PUT /v1/devices/{serial_number}/live — bulk update zone power/temp.
-
-        This is the canonical power control endpoint. Each zone dict must
-        include `id` and at least one of `on` (bool) or `temp` (float,
-        Celsius for OSCT001-1).
-
-        **Path uses `serial_number`, NOT the device UUID `id`.** Calling
-        this with the UUID returns `403 "Device not found"`. Verified via
-        `orion_info.py --power-on/--power-off`.
-
-        Example:
-            zones=[{"id": "zone_a", "on": True, "temp": 20.5},
-                   {"id": "zone_b", "on": False}]
-        """
-        await self.ensure_valid_token()
         return await self._request(
             "PUT",
-            f"/v1/devices/{device_serial}/live",
-            json_data={"zones": zones},
+            f"/v1/devices/{_segment(device_id)}/zones",
+            json_body={"zones": zones},
         )
 
-    async def update_live_device_zone(
+    async def set_zone(
         self,
-        device_serial: str,
+        device_id: str,
         zone_id: str,
-        *,
         on: bool | None = None,
         temp: float | None = None,
-    ) -> dict:
-        """PUT /v1/devices/{serial_number}/live/zones/{zoneId} — single-zone update.
-
-        Same identifier rule as `update_live_device_zones`: the path
-        segment is the device's `serial_number`, not its UUID `id`.
-
-        At least one of `on` or `temp` must be provided. `temp` is in the
-        device's native unit (Celsius for OSCT001-1).
-        """
-        await self.ensure_valid_token()
+    ) -> dict[str, Any]:
+        """``PUT /v1/devices/{device_id}/zones/{zone_id}``: ``{on?, temp?}`` (°C)."""
+        if on is None and temp is None:
+            raise ValueError("set_zone needs on, temp or both")
         body: dict[str, Any] = {}
         if on is not None:
             body["on"] = on
         if temp is not None:
             body["temp"] = temp
+        return await self._request(
+            "PUT",
+            f"/v1/devices/{_segment(device_id)}/zones/{_segment(zone_id)}",
+            json_body=body,
+        )
+
+    async def update_device_settings(
+        self,
+        device_id: str,
+        led_brightness: int | None = None,
+        quiet_mode: bool | None = None,
+    ) -> dict[str, Any]:
+        """``PATCH /v1/devices/{device_id}/settings``: only the given fields."""
+        body: dict[str, Any] = {}
+        if led_brightness is not None:
+            body["led_brightness"] = led_brightness
+        if quiet_mode is not None:
+            body["quiet_mode"] = quiet_mode
         if not body:
-            raise ValueError("update_live_device_zone requires `on` or `temp`")
+            raise ValueError("update_device_settings needs led_brightness or quiet_mode")
         return await self._request(
-            "PUT",
-            f"/v1/devices/{device_serial}/live/zones/{zone_id}",
-            json_data=body,
+            "PATCH", f"/v1/devices/{_segment(device_id)}/settings", json_body=body
         )
 
-    async def device_action(
-        self, device_id: str, action: str, value: Any | None = None
-    ) -> dict:
-        """POST /v1/devices/{deviceId}/action — perform device action.
+    # ── Sleep configuration ───────────────────────────────────────────
 
-        Not a power endpoint. Valid actions (per DeviceAllowedAction enum):
-        split, swap, device_name, device_orientation, device_led_brightness,
-        device_quiet_mode, device_reboot, device_reset, device_forget_wifi,
-        device_deactivate, invite_user, add_new_guest, remove_guest.
-        """
-        await self.ensure_valid_token()
-        body: dict[str, Any] = {"action": action}
-        if value is not None:
-            body["value"] = value
+    async def get_sleep_configuration(self) -> dict[str, Any]:
+        """``GET /v1/sleep-configuration``: the key owner's own configuration."""
+        return await self._request("GET", "/v1/sleep-configuration")
+
+    async def set_away(
+        self,
+        is_away: bool,
+        return_date: str | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/sleep-configuration/away``: ``{is_away, return_date?, user_id?}``."""
+        body: dict[str, Any] = {"is_away": is_away}
+        if return_date is not None:
+            body["return_date"] = return_date
+        if user_id is not None:
+            body["user_id"] = user_id
         return await self._request(
-            "POST", f"/v1/devices/{device_id}/action", json_data=body
+            "POST", "/v1/sleep-configuration/away", json_body=body
         )
 
-    async def activate_device(self, device_id: str, model: str) -> dict:
-        """POST /v1/devices/{deviceId}/activate — pair/register a device."""
-        await self.ensure_valid_token()
+    # ── Schedules ─────────────────────────────────────────────────────
+
+    async def get_schedules(
+        self, user_id: str | None = None, days: int = 1
+    ) -> dict[str, Any]:
+        """``GET /v1/schedules``: ``{schedules: {user_id: {today, week, nights}}}``."""
         return await self._request(
-            "POST",
-            f"/v1/devices/{device_id}/activate",
-            json_data={"model": model},
+            "GET", "/v1/schedules", params=_params(user_id=user_id, days=days)
         )
 
-    async def deactivate_device(self, device_id: str) -> dict:
-        """POST /v1/devices/{deviceId}/deactivate — unpair a device."""
-        await self.ensure_valid_token()
-        return await self._request("POST", f"/v1/devices/{device_id}/deactivate")
+    async def update_schedules(
+        self, week: list[dict[str, Any]], user_id: str | None = None
+    ) -> dict[str, Any]:
+        """``PUT /v1/schedules``: change week days; answers the changed schedule."""
+        body: dict[str, Any] = {"week": week}
+        if user_id is not None:
+            body["user_id"] = user_id
+        return await self._request("PUT", "/v1/schedules", json_body=body)
 
-    async def trigger_firmware_update(self, device_id: str) -> dict:
-        """POST /v1/devices/{deviceId}/update — trigger firmware update."""
-        await self.ensure_valid_token()
-        return await self._request("POST", f"/v1/devices/{device_id}/update")
+    # ── Insights and Orion Intelligence ───────────────────────────────
 
-    async def update_schedule_temperature(
-        self, day: int, field: str, celsius: float
-    ) -> dict:
-        """Update a single temperature field on a specific schedule day.
-
-        PUT /v1/sleep-schedules with body {"schedules": [{"day": N, field: value}]}.
-        Verified against live API — partial updates work (only the specified
-        field is changed, other fields are preserved).
-
-        Args:
-            day: Day of week (0=Monday ... 6=Sunday).
-            field: One of bedtime_temp, phase_1_temp, phase_2_temp, wakeup_temp.
-            celsius: Absolute Celsius value.
-        """
-        await self.ensure_valid_token()
+    async def get_insights(
+        self,
+        granularity: str | None = None,
+        anchor: str | None = None,
+        count: int | None = None,
+        include_all_sessions: bool = False,
+    ) -> dict[str, Any]:
+        """``GET /v1/insights``: scores, metrics and sessions (always your own)."""
         return await self._request(
-            "PUT",
-            "/v1/sleep-schedules",
-            json_data={"schedules": [{"day": day, field: celsius}]},
+            "GET",
+            "/v1/insights",
+            params=_params(
+                granularity=granularity,
+                anchor=anchor,
+                count=count,
+                include_all_sessions=True if include_all_sessions else None,
+            ),
         )
 
-    async def update_sleep_schedule(
-        self, schedule_data: dict, action: str | None = None
-    ) -> dict:
-        """PUT /v1/sleep-schedules — update sleep schedule."""
-        await self.ensure_valid_token()
-        params = {}
-        if action:
-            params["action"] = action
+    async def list_intelligence_changes(
+        self, limit: int | None = None, before: str | None = None
+    ) -> dict[str, Any]:
+        """``GET /v1/intelligence/changes``: ``{changes[...], next}``."""
         return await self._request(
-            "PUT", "/v1/sleep-schedules", json_data=schedule_data, params=params
+            "GET",
+            "/v1/intelligence/changes",
+            params=_params(limit=limit, before=before),
         )

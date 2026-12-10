@@ -18,7 +18,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .coordinator import OrionDataUpdateCoordinator
-from .entity import OrionBaseEntity
+from .entity import OrionBaseEntity, entity_wanted
 from .faults import with_error_names
 from .hub_health import (
     HubHealth,
@@ -31,9 +31,9 @@ from .hub_health import (
 _LOGGER = logging.getLogger(__name__)
 
 
-# Sensors exposed on every ``live_device.{snapshot,update}`` payload.
-# Mapping to zone_a/zone_b isn't verified yet; we expose the raw names
-# the server uses so the user can build their own side mapping.
+# Topper sensors in the live state's ``status.sensors`` (not in the official
+# spec; created only when reported). Mapping to zone_a/zone_b isn't verified,
+# so entities use the raw names and users build their own side mapping.
 _TOPPER_SENSORS: tuple[str, ...] = ("sensor1", "sensor2")
 
 
@@ -50,32 +50,41 @@ async def async_setup_entry(
         device_id = device.get("id")
         if not device_id:
             continue
-        entities.append(OrionSessionActiveBinarySensor(coordinator, device_id))
+        device_entities: list[BinarySensorEntity] = []
+        device_entities.append(OrionSessionActiveBinarySensor(coordinator, device_id))
         # Partner (second-side) parity — the partner's own session-active
         # state. Only created when a partner account is linked.
         if coordinator.has_partner:
-            entities.append(
+            device_entities.append(
                 OrionSessionActiveBinarySensor(
                     coordinator, device_id, is_partner=True
                 )
             )
         for sensor_name in _TOPPER_SENSORS:
-            entities.append(
+            device_entities.append(
                 OrionSensorOnBedBinarySensor(coordinator, device_id, sensor_name)
             )
 
-        entities.append(OrionProblemBinarySensor(coordinator, device_id))
+        device_entities.append(OrionProblemBinarySensor(coordinator, device_id))
 
         # Hub health: once per device (it belongs to the hub, not a user),
         # so never duplicated for a partner account.
         for description in HUB_HEALTH_BINARY_SENSORS:
-            entities.append(
+            device_entities.append(
                 OrionHubHealthBinarySensor(coordinator, device_id, description)
             )
         for sensor_name in _TOPPER_SENSORS:
-            entities.append(
+            device_entities.append(
                 OrionPadSensorProblemBinarySensor(coordinator, device_id, sensor_name)
             )
+
+        # Entities on undocumented live ``status`` paths exist only when the
+        # setup-time live answer carries them (REQ-025).
+        entities.extend(
+            entity
+            for entity in device_entities
+            if entity_wanted(coordinator, device_id, "binary_sensor", entity.unique_id)
+        )
 
     async_add_entities(entities)
 
@@ -83,8 +92,8 @@ async def async_setup_entry(
 class OrionSessionActiveBinarySensor(OrionBaseEntity, BinarySensorEntity):
     """Binary sensor indicating if a sleep session is active.
 
-    Determined by checking if the latest session in insights has
-    is_in_progress == True.
+    On when a session of the key's recent insights days is in progress
+    (``parsing.session_in_progress``); ``None`` before the first answer.
 
     We intentionally do NOT set a device_class here. Using
     BinarySensorDeviceClass.RUNNING shows "Running / Not running" which
@@ -112,28 +121,19 @@ class OrionSessionActiveBinarySensor(OrionBaseEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool | None:
         """Return True if a sleep session is currently active."""
-        session = (
-            self.coordinator.get_partner_latest_session()
-            if self._is_partner
-            else self.coordinator.get_latest_session()
-        )
-        if not session:
-            return False
-        return session.get("is_in_progress", False)
+        return self.coordinator.session_active(partner=self._is_partner)
 
 
 class OrionSensorOnBedBinarySensor(OrionBaseEntity, BinarySensorEntity):
     """Per-topper-sensor occupancy detector.
 
-    Drives off the WebSocket ``status.sensors.<sensor_name>.status_text``
+    Drives off the live state's ``status.sensors.<sensor_name>.status_text``
     field: ``"left_bed"`` means empty, any other value (observed:
     ``"normal"``) means the sensor detects a person.
 
-    The WS frames themselves arrive in realtime, but the topper's own
-    classification of on-bed vs. left-bed is slow: observed latency is
-    roughly 30 s to 1 minute after sitting down or getting up before
-    ``status_text`` transitions. Heart-rate/breath-rate updates are
-    faster since those come straight off the sensor.
+    The live state is read every live interval (default 30 s), and the
+    topper's own on-bed / left-bed classification lags the real event by
+    roughly 30 s to 1 minute.
 
     The two sensors (``sensor1`` / ``sensor2``) correspond to the two
     measurement pads in the topper. Their mapping to ``zone_a`` /

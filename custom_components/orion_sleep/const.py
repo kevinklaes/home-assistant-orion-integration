@@ -1,81 +1,66 @@
 """Constants for the Orion Sleep integration."""
 
+# Entry-data key strings are defined once in migration.py (which must stay
+# import-free for the tests) and re-exported here.
+from .migration import (  # noqa: F401  (re-exported)
+    API_KEY_PREFIX,
+    AUTH_METHOD_API_KEY,
+    CONF_API_KEY,
+    CONF_AUTH_METHOD,
+    CONF_AUTH_VALUE,
+    CONF_PARTNER_API_KEY,
+    CONF_PARTNER_AUTH_METHOD,
+    CONF_PARTNER_AUTH_VALUE,
+    CONF_PARTNER_KEY_REQUIRED,
+)
+from .parsing import DEFAULT_RELATIVE_TEMP_TABLE  # noqa: F401  (re-exported)
+
 DOMAIN = "orion_sleep"
-API_BASE_URL = "https://api1.orionbed.com"
 
-# Live device WebSocket. Full URL is built as
-# f"{WS_BASE_URL}/device/{serial_number}?token={jwt}".
-WS_BASE_URL = "wss://live.api1.orionbed.com"
-WS_USER_AGENT = "okhttp/4.12.0"  # what the Android app sends; known-good
+# Orion's official API (https://docs.orionsleep.com). Every request path
+# starts with /v1; tests/test_spec_paths.py checks them against openapi.json.
+API_BASE_URL = "https://api.orionsleep.com"
+REQUEST_TIMEOUT_SECONDS = 30
 
-# How stale a WS connection is allowed to get before we treat it as dropped
-# (the server pushes a live_device.update at least every ~2s).
-WS_STALE_AFTER_SECONDS = 30.0
-# Exponential reconnect backoff bounds.
-WS_RECONNECT_MIN_DELAY = 1.0
-WS_RECONNECT_MAX_DELAY = 60.0
-
-# Auth methods (value stored in CONF_AUTH_METHOD)
-AUTH_METHOD_EMAIL = "email"
-AUTH_METHOD_PHONE = "phone"
-AUTH_METHOD_API_KEY = "api_key"
-
-# Config entry data keys (stored in config_entry.data)
-CONF_AUTH_METHOD = "auth_method"  # "email", "phone", or "api_key"
-CONF_AUTH_VALUE = "auth_value"  # email/phone (OTP) or account email (API key)
-CONF_ACCESS_TOKEN = "access_token"
-CONF_REFRESH_TOKEN = "refresh_token"
-CONF_EXPIRES_AT = "expires_at"  # Unix timestamp
-# Long-lived API key (Orion web portal). Stored when CONF_AUTH_METHOD ==
-# AUTH_METHOD_API_KEY; used as a drop-in bearer credential (no OTP/refresh).
-CONF_API_KEY = "api_key"
+# Auth: personal API keys (they start with API_KEY_PREFIX, "os_"), sent as a
+# bearer token. CONF_AUTH_METHOD is always "api_key" from 2.0.0 on;
+# CONF_AUTH_VALUE keeps the 1.x account email/phone as a label.
 
 # Options flow keys
-CONF_SCAN_INTERVAL = "scan_interval"  # polling interval in seconds
+# Slow cadence: devices, schedules, sleep configuration, insights and
+# Orion Intelligence changes.
+CONF_SCAN_INTERVAL = "scan_interval"
 DEFAULT_SCAN_INTERVAL = 600  # 10 minutes
-
-# Insights
-CONF_INSIGHTS_DAYS = "insights_days"
-DEFAULT_INSIGHTS_DAYS = 7
+MIN_SCAN_INTERVAL = 60
+MAX_SCAN_INTERVAL = 3600
+# Fast cadence: the live state of each device (GET /v1/devices/{device_id}).
+# The rate-limit page asks not to poll live state in a tight loop.
+CONF_LIVE_SCAN_INTERVAL = "live_scan_interval"
+DEFAULT_LIVE_SCAN_INTERVAL = 30
+MIN_LIVE_SCAN_INTERVAL = 10
+MAX_LIVE_SCAN_INTERVAL = 300
 
 # Zone-to-side mapping (options flow)
 CONF_ZONE_LEFT = "zone_left"
 DEFAULT_ZONE_LEFT = "zone_a"  # zone_a is left by default; swap via options if needed
 
-# Partner account — tokens stored in entry.data, flag stored in entry.options
-# so that adding/removing a partner triggers the options-change reload path.
-CONF_PARTNER_AUTH_METHOD = "partner_auth_method"
-CONF_PARTNER_AUTH_VALUE = "partner_auth_value"
-CONF_PARTNER_ACCESS_TOKEN = "partner_access_token"
-CONF_PARTNER_REFRESH_TOKEN = "partner_refresh_token"
-CONF_PARTNER_EXPIRES_AT = "partner_expires_at"
-CONF_PARTNER_API_KEY = "partner_api_key"  # long-lived partner API key
+# Partner account: its own API key in entry.data (CONF_PARTNER_API_KEY); the
+# flag in entry.options so that adding/removing a partner triggers the
+# options-change reload path. CONF_PARTNER_KEY_REQUIRED is set by the v1 -> v2
+# migration for a partner that signed in with a code: the official API needs
+# the partner's own key, so the user is asked for one.
 CONF_PARTNER_CONFIGURED = "partner_configured"  # bool in options; triggers reload
 
-# The Orion app displays temperature as a relative offset (-10 to +10).
-# The mapping between offset and absolute Celsius is NON-LINEAR and comes
-# from the device's temperature_scale.relative[] lookup table.
-# Fallback table used when the device data isn't available yet:
-DEFAULT_RELATIVE_TEMP_TABLE: list[dict[str, float]] = [
-    {"in": -10, "out": 10},
-    {"in": -9, "out": 12},
-    {"in": -8, "out": 14},
-    {"in": -7, "out": 16},
-    {"in": -6, "out": 17.5},
-    {"in": -5, "out": 19},
-    {"in": -4, "out": 20.5},
-    {"in": -3, "out": 23},
-    {"in": -2, "out": 24.5},
-    {"in": -1, "out": 26},
-    {"in": 0, "out": 27.5},
-    {"in": 1, "out": 29},
-    {"in": 2, "out": 30.5},
-    {"in": 3, "out": 32},
-    {"in": 4, "out": 33.5},
-    {"in": 5, "out": 35},
-    {"in": 6, "out": 37},
-    {"in": 7, "out": 39},
-    {"in": 8, "out": 41},
-    {"in": 9, "out": 43},
-    {"in": 10, "out": 45},
-]
+# Repairs issues (translation keys; the issue id adds the entry id).
+ISSUE_PARTNER_KEY_REQUIRED = "partner_api_key_required"
+ISSUE_PARTNER_KEY_INVALID = "partner_api_key_invalid"
+
+# Polling details
+SCHEDULE_DAYS = 1  # tonight only; GET /v1/schedules always includes week[]
+INSIGHTS_SESSION_DAYS = 2  # "last night" and "tonight" counted back from tomorrow
+INTELLIGENCE_CHANGES_LIMIT = 20  # one page per slow poll (REQ-026)
+
+# The app shows temperature as a relative offset (-10 to +10). The official
+# device list has no per-device scale, so DEFAULT_RELATIVE_TEMP_TABLE
+# (defined in parsing.py and imported above: one source of truth) is always
+# used.

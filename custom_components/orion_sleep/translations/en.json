@@ -2,115 +2,93 @@
   "config": {
     "step": {
       "user": {
-        "title": "Orion Sleep Login",
-        "description": "Choose how you log in to your Orion Sleep account.",
-        "data": {
-          "auth_method": "Login method"
-        }
-      },
-      "email": {
-        "title": "Orion Sleep Login",
-        "description": "Enter your Orion Sleep account email. A verification code will be sent to you.",
-        "data": {
-          "email": "Email address"
-        }
-      },
-      "phone": {
-        "title": "Orion Sleep Login",
-        "description": "Enter your Orion Sleep account phone number. A verification code will be sent to you. Must be 11 digits, ex: 15552221234.",
-        "data": {
-          "phone": "Phone number"
-        }
-      },
-      "api_key": {
-        "title": "Orion Sleep API Key",
-        "description": "Paste an API key generated at https://app.orionsleep.com/api-keys. No verification code is needed. If you are re-authenticating, generate a fresh key first — a revoked key will fail.",
+        "title": "Orion Sleep API key",
+        "description": "Create a personal API key at https://docs.orionsleep.com/api-keys and paste it here. Keys start with `os_`.",
         "data": {
           "api_key": "API key"
-        }
-      },
-      "verify": {
-        "title": "Enter Verification Code",
-        "description": "A verification code has been sent. Please enter it below.",
-        "data": {
-          "code": "Verification code"
+        },
+        "data_description": {
+          "api_key": "Your personal Orion API key. It starts with `os_`."
         }
       },
       "reauth_confirm": {
-        "title": "Re-authenticate Orion Sleep",
-        "description": "Your Orion Sleep session has expired. Press submit to receive a new verification code."
+        "title": "New Orion Sleep API key needed",
+        "description": "Orion's official API uses API keys only: sign-in codes and earlier keys no longer work, or this key was revoked. Create a personal API key at https://docs.orionsleep.com/api-keys and paste it here. Keys start with `os_`.",
+        "data": {
+          "api_key": "API key"
+        }
       }
     },
     "error": {
-      "cannot_connect": "Failed to connect to Orion Sleep API",
-      "invalid_code": "Invalid verification code",
-      "invalid_api_key": "Invalid or revoked API key",
-      "invalid_auth": "Authentication failed",
-      "invalid_phone": "Phone number must include the leading 1 country code and be 11 digits total (e.g. 15551234567).",
-      "unknown": "An unexpected error occurred"
+      "invalid_key_format": "That is not an Orion API key. Keys start with `os_`.",
+      "invalid_auth": "Orion refused this API key. Check that it was copied in full and has not been revoked.",
+      "cannot_connect": "Failed to connect to the Orion API.",
+      "api_unavailable": "Orion's official API is not available to this account yet. Try again later.",
+      "rate_limited": "Too many requests to the Orion API. Wait a minute and try again.",
+      "unknown": "An unexpected error occurred."
     },
     "abort": {
-      "already_configured": "This account is already configured",
-      "reauth_successful": "Re-authentication successful"
+      "already_configured": "This Orion account is already configured.",
+      "reauth_successful": "The new API key was saved.",
+      "reauth_failed": "The entry to re-authenticate no longer exists.",
+      "wrong_account": "This API key belongs to a different Orion account than this entry."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Orion Sleep Options",
+        "title": "Orion Sleep options",
         "data": {
-          "scan_interval": "Polling interval (seconds)",
-          "insights_days": "Days of sleep insights to fetch",
+          "scan_interval": "Slow polling interval (seconds)",
+          "live_scan_interval": "Live polling interval (seconds)",
           "zone_left": "Left side zone",
           "partner_action": "Partner account"
         },
         "data_description": {
+          "scan_interval": "How often devices, schedules, away mode, sleep insights and Orion Intelligence changes are read (60 to 3600 seconds).",
+          "live_scan_interval": "How often each bed's live state is read (10 to 300 seconds).",
           "zone_left": "Which physical zone is on the left side of the bed. Change this if left and right entities are swapped.",
-          "partner_action": "Add a second Orion account to show sleep data for the other side of the bed."
-        }
-      },
-      "partner_method": {
-        "title": "Partner Account Login",
-        "description": "Choose how the partner logs in to their Orion Sleep account.",
-        "data": {
-          "auth_method": "Login method"
-        }
-      },
-      "partner_email": {
-        "title": "Partner Account Login",
-        "description": "Enter the partner's Orion Sleep email. A verification code will be sent to them.",
-        "data": {
-          "email": "Email address"
-        }
-      },
-      "partner_phone": {
-        "title": "Partner Account Login",
-        "description": "Enter the partner's Orion Sleep phone number. Must be 11 digits, ex: 15552221234.",
-        "data": {
-          "phone": "Phone number"
+          "partner_action": "A second Orion account shows sleep data for the other side of the bed. It needs that person's own API key."
         }
       },
       "partner_api_key": {
-        "title": "Partner API Key",
-        "description": "Paste the partner's API key generated at https://app.orionsleep.com/api-keys. No verification code is needed.",
+        "title": "Partner API key",
+        "description": "Paste the partner's own personal API key, created at https://docs.orionsleep.com/api-keys while signed in as the partner. Keys start with `os_`. A key cannot read another person's insights.",
         "data": {
           "api_key": "API key"
         }
-      },
-      "partner_verify": {
-        "title": "Partner Verification Code",
-        "description": "Enter the verification code sent to the partner's phone or email.",
-        "data": {
-          "code": "Verification code"
-        }
       }
+    },
+    "error": {
+      "invalid_key_format": "That is not an Orion API key. Keys start with `os_`.",
+      "invalid_auth": "Orion refused this API key. Check that it was copied in full and has not been revoked.",
+      "cannot_connect": "Failed to connect to the Orion API.",
+      "api_unavailable": "Orion's official API is not available to this account yet. Try again later.",
+      "rate_limited": "Too many requests to the Orion API. Wait a minute and try again.",
+      "unknown": "An unexpected error occurred."
+    }
+  },
+  "selector": {
+    "partner_action": {
+      "options": {
+        "keep": "Keep the partner account as it is",
+        "set": "Add or replace the partner's API key",
+        "remove": "Remove the partner account"
+      }
+    }
+  },
+  "issues": {
+    "partner_api_key_required": {
+      "title": "Orion Sleep partner needs an API key",
+      "description": "Orion's official API uses API keys only, so the partner account that signed in with a code no longer works. Create an API key for the partner at https://docs.orionsleep.com/api-keys (keys start with `os_`), then open the Orion Sleep integration options, choose \"Add or replace the partner's API key\" and paste it. Partner entities are not created until then."
+    },
+    "partner_api_key_invalid": {
+      "title": "Orion Sleep partner API key was refused",
+      "description": "Orion refused the partner's API key; it may have been revoked. Create a new key for the partner at https://docs.orionsleep.com/api-keys, then open the Orion Sleep integration options, choose \"Add or replace the partner's API key\" and paste it. Your own side keeps working."
     }
   },
   "entity": {
     "climate": {
-      "bed_climate": {
-        "name": "Bed Climate"
-      },
       "bed_climate_left": {
         "name": "Bed Climate Left"
       },
@@ -161,11 +139,6 @@
         "name": "Sensor 2 Problem"
       }
     },
-    "button": {
-      "reboot": {
-        "name": "Reboot"
-      }
-    },
     "switch": {
       "power": {
         "name": "Power"
@@ -181,6 +154,9 @@
       },
       "partner_sleep_schedule": {
         "name": "Partner Sleep Schedule"
+      },
+      "quiet_mode": {
+        "name": "Quiet Mode"
       }
     },
     "number": {
@@ -188,25 +164,28 @@
         "name": "Bedtime Temperature Offset"
       },
       "phase_1_temp_offset": {
-        "name": "Asleep Phase 1 Offset"
+        "name": "Night Temperature Offset"
       },
       "phase_2_temp_offset": {
-        "name": "Asleep Phase 2 Offset"
+        "name": "Dawn Temperature Offset"
       },
       "wakeup_temp_offset": {
-        "name": "Wake Up Temperature Offset"
+        "name": "Alarm Temperature Offset"
+      },
+      "led_brightness": {
+        "name": "LED Brightness"
       },
       "partner_bedtime_temp_offset": {
         "name": "Partner Bedtime Temperature Offset"
       },
       "partner_phase_1_temp_offset": {
-        "name": "Partner Asleep Phase 1 Offset"
+        "name": "Partner Night Temperature Offset"
       },
       "partner_phase_2_temp_offset": {
-        "name": "Partner Asleep Phase 2 Offset"
+        "name": "Partner Dawn Temperature Offset"
       },
       "partner_wakeup_temp_offset": {
-        "name": "Partner Wake Up Temperature Offset"
+        "name": "Partner Alarm Temperature Offset"
       }
     },
     "sensor": {
@@ -258,9 +237,6 @@
       "hrv_right": {
         "name": "HRV Right"
       },
-      "body_movement_rate": {
-        "name": "Body Movement Rate"
-      },
       "restless_time": {
         "name": "Restless Time"
       },
@@ -303,9 +279,6 @@
       "partner_breath_rate": {
         "name": "Partner Breath Rate"
       },
-      "partner_body_movement_rate": {
-        "name": "Partner Body Movement Rate"
-      },
       "partner_restless_time": {
         "name": "Partner Restless Time"
       },
@@ -342,12 +315,6 @@
       "partner_wakeup_temp": {
         "name": "Partner Wake Up Temperature"
       },
-      "current_temp_offset": {
-        "name": "Current Temperature Offset"
-      },
-      "partner_current_temp_offset": {
-        "name": "Partner Current Temperature Offset"
-      },
       "consistency": {
         "name": "Consistency"
       },
@@ -365,17 +332,6 @@
       },
       "partner_temperature_recommendations": {
         "name": "Partner Temperature Recommendations"
-      },
-      "websocket_state": {
-        "name": "Live Connection",
-        "state": {
-          "stopped": "Stopped",
-          "connecting": "Connecting",
-          "connected": "Connected",
-          "reconnecting": "Reconnecting",
-          "device_offline": "Device offline",
-          "auth_failed": "Auth failed"
-        }
       },
       "sensor1_live_heart_rate": {
         "name": "Sensor 1 Heart Rate"
@@ -445,9 +401,6 @@
       },
       "water_fill": {
         "name": "Water Fill"
-      },
-      "led_brightness": {
-        "name": "LED Brightness"
       },
       "sensor1_firmware": {
         "name": "Sensor 1 Firmware"

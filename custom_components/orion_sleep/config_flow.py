@@ -1,9 +1,17 @@
-"""Config flow for Orion Sleep integration."""
+"""Config flow for Orion Sleep (official API, personal API keys only).
+
+Orion's official API accepts only personal API keys (``os_…``), created at
+https://docs.orionsleep.com/api-keys. A key is checked locally first (it must
+start with ``os_``) and then with two read calls: ``GET /v1/devices`` and a
+one-day ``GET /v1/insights``, whose ``user_id`` ("always your own") becomes
+the entry's ``unique_id``. The key itself is never used as an id or a title.
+"""
 
 from __future__ import annotations
 
 import logging
-import re
+import uuid
+from dataclasses import dataclass
 from typing import Any
 
 import voluptuous as vol
@@ -14,58 +22,164 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlow,
 )
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
 
-from .api import OrionApiClient, OrionApiError, OrionAuthError, OrionConnectionError
+from . import parsing
+from .api import (
+    OrionApiClient,
+    OrionApiError,
+    OrionAuthError,
+    OrionConnectionError,
+    OrionRateLimitError,
+)
 from .const import (
     AUTH_METHOD_API_KEY,
-    AUTH_METHOD_EMAIL,
-    AUTH_METHOD_PHONE,
-    CONF_ACCESS_TOKEN,
     CONF_API_KEY,
     CONF_AUTH_METHOD,
-    CONF_AUTH_VALUE,
-    CONF_EXPIRES_AT,
-    CONF_INSIGHTS_DAYS,
-    CONF_PARTNER_ACCESS_TOKEN,
+    CONF_LIVE_SCAN_INTERVAL,
     CONF_PARTNER_API_KEY,
     CONF_PARTNER_AUTH_METHOD,
     CONF_PARTNER_AUTH_VALUE,
     CONF_PARTNER_CONFIGURED,
-    CONF_PARTNER_EXPIRES_AT,
-    CONF_PARTNER_REFRESH_TOKEN,
-    CONF_REFRESH_TOKEN,
+    CONF_PARTNER_KEY_REQUIRED,
     CONF_SCAN_INTERVAL,
     CONF_ZONE_LEFT,
-    DEFAULT_INSIGHTS_DAYS,
+    DEFAULT_LIVE_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_ZONE_LEFT,
     DOMAIN,
+    MAX_LIVE_SCAN_INTERVAL,
+    MAX_SCAN_INTERVAL,
+    MIN_LIVE_SCAN_INTERVAL,
+    MIN_SCAN_INTERVAL,
 )
+from .migration import normalize_api_key
 
 _LOGGER = logging.getLogger(__name__)
 
-# Orion's auth endpoint requires a full US phone number including the leading
-# country code ("1"), e.g. 15132015808. Anything shorter is rejected server-side.
-_PHONE_RE = re.compile(r"^1\d{10}$")
+DEFAULT_TITLE = "Orion Sleep"
+
+# Form errors (translation keys under config.error / options.error).
+ERROR_INVALID_KEY_FORMAT = "invalid_key_format"
+ERROR_INVALID_AUTH = "invalid_auth"
+ERROR_CANNOT_CONNECT = "cannot_connect"
+ERROR_API_UNAVAILABLE = "api_unavailable"
+ERROR_RATE_LIMITED = "rate_limited"
+ERROR_UNKNOWN = "unknown"
+
+# Options flow: what to do with the partner (second-side) account.
+CONF_PARTNER_ACTION = "partner_action"
+PARTNER_ACTION_KEEP = "keep"
+PARTNER_ACTION_SET = "set"
+PARTNER_ACTION_REMOVE = "remove"
+
+# Partner fields dropped from entry.data when the partner is removed.
+_PARTNER_DATA_KEYS = (
+    CONF_PARTNER_API_KEY,
+    CONF_PARTNER_AUTH_METHOD,
+    CONF_PARTNER_AUTH_VALUE,
+    CONF_PARTNER_KEY_REQUIRED,
+)
+
+API_KEY_SCHEMA = vol.Schema({vol.Required(CONF_API_KEY): str})
 
 
-def _normalize_phone(raw: str) -> str:
-    """Strip spaces, dashes, parens and a leading + from a phone number."""
-    return re.sub(r"[\s\-\(\)\+]", "", raw or "")
+@dataclass(frozen=True)
+class KeyAccount:
+    """What a valid key tells us: the owner's id and a title for the entry."""
+
+    user_id: str
+    title: str
+
+
+class KeyValidationError(Exception):
+    """A key was refused; ``error`` is the form error's translation key."""
+
+    def __init__(self, error: str) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+async def validate_api_key(hass: HomeAssistant, api_key: str) -> KeyAccount:
+    """Check a (normalised) key with ``GET /v1/devices`` + one-day insights.
+
+    Raises :class:`KeyValidationError` with the form error to show. Never
+    logs or returns the key.
+    """
+    client = OrionApiClient(async_get_clientsession(hass), api_key)
+    try:
+        devices = parsing.parse_devices(await client.list_devices())
+        insights = await client.get_insights(granularity="day", count=1)
+    except OrionAuthError as err:
+        raise KeyValidationError(ERROR_INVALID_AUTH) from err
+    except OrionRateLimitError as err:
+        raise KeyValidationError(ERROR_RATE_LIMITED) from err
+    except OrionConnectionError as err:
+        raise KeyValidationError(ERROR_CANNOT_CONNECT) from err
+    except OrionApiError as err:
+        if err.code == "unavailable":
+            raise KeyValidationError(ERROR_API_UNAVAILABLE) from err
+        _LOGGER.warning("Orion key check failed: %s", err)
+        raise KeyValidationError(ERROR_UNKNOWN) from err
+    except Exception as err:  # noqa: BLE001 - any other failure is "unknown"
+        _LOGGER.exception("Unexpected error while checking an Orion API key")
+        raise KeyValidationError(ERROR_UNKNOWN) from err
+
+    user_id = insights.get("user_id") if isinstance(insights, dict) else None
+    if not isinstance(user_id, str) or not user_id:
+        _LOGGER.warning("Orion insights answer carried no user_id")
+        raise KeyValidationError(ERROR_UNKNOWN)
+
+    title = DEFAULT_TITLE
+    for device in devices:
+        name = device.get("name")
+        if isinstance(name, str) and name.strip():
+            title = f"{DEFAULT_TITLE} ({name.strip()})"
+            break
+    return KeyAccount(user_id=user_id, title=title)
+
+
+async def _check_key_input(
+    hass: HomeAssistant, raw: Any
+) -> tuple[str | None, KeyAccount | None, dict[str, str]]:
+    """Form helper: ``(key, account, errors)`` for a submitted key field."""
+    api_key = normalize_api_key(raw)
+    if api_key is None:
+        # Refused locally: no request is sent.
+        return None, None, {CONF_API_KEY: ERROR_INVALID_KEY_FORMAT}
+    try:
+        account = await validate_api_key(hass, api_key)
+    except KeyValidationError as err:
+        return api_key, None, {"base": err.error}
+    return api_key, account, {}
+
+
+def _is_user_id(value: Any) -> bool:
+    """Whether an entry ``unique_id`` is an official user id (a UUID).
+
+    1.x entries used the account's email or phone number; those legacy ids
+    are not compared with the key's account.
+    """
+    if not isinstance(value, str):
+        return False
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
 
 
 class OrionSleepConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for Orion Sleep."""
+    """Add an Orion Sleep account by its personal API key."""
 
-    VERSION = 1
-
-    def __init__(self) -> None:
-        """Initialize the config flow."""
-        self._auth_method: str | None = None
-        self._auth_value: str | None = None
-        self._reauth_entry: ConfigEntry | None = None
+    VERSION = 2
+    MINOR_VERSION = 1
 
     @staticmethod
     @callback
@@ -76,579 +190,172 @@ class OrionSleepConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Step 1: User picks login method (email, phone, or API key)."""
-        if user_input is not None:
-            self._auth_method = user_input[CONF_AUTH_METHOD]
-            if self._auth_method == AUTH_METHOD_EMAIL:
-                return await self.async_step_email()
-            if self._auth_method == AUTH_METHOD_API_KEY:
-                return await self.async_step_api_key()
-            return await self.async_step_phone()
-
-        return self.async_show_form(
-            step_id="user",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_AUTH_METHOD, default=AUTH_METHOD_EMAIL): vol.In(
-                        {
-                            AUTH_METHOD_EMAIL: "Email",
-                            AUTH_METHOD_PHONE: "Phone",
-                            AUTH_METHOD_API_KEY: "API key",
-                        }
-                    ),
-                }
-            ),
-        )
-
-    async def async_step_api_key(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Step 1c: User pastes a long-lived API key from the Orion web portal.
-
-        The key is validated by fetching the account profile (GET /v1/auth/me);
-        the returned email is used as the unique_id/title so an account added
-        via API key can't be duplicated by the OTP flow (or vice versa).
-        """
+        """Ask for an API key, check it and create the entry."""
         errors: dict[str, str] = {}
-
         if user_input is not None:
-            api_key = user_input[CONF_API_KEY].strip()
-            session = async_get_clientsession(self.hass)
-            client = OrionApiClient(session=session, access_token=api_key, is_api_key=True)
-            try:
-                user = await client.get_current_user()
-            except OrionAuthError:
-                errors["base"] = "invalid_api_key"
-            except OrionConnectionError:
-                errors["base"] = "cannot_connect"
-            except OrionApiError:
-                errors["base"] = "unknown"
-            else:
-                email = (user.get("email") or "").strip()
-                unique_id = email.lower() if email else api_key
-                await self.async_set_unique_id(unique_id)
-                if self._reauth_entry is None:
-                    self._abort_if_unique_id_configured()
-
-                data = {
-                    CONF_AUTH_METHOD: AUTH_METHOD_API_KEY,
-                    CONF_AUTH_VALUE: email,
-                    CONF_API_KEY: api_key,
-                }
-
-                if self._reauth_entry:
-                    self.hass.config_entries.async_update_entry(
-                        self._reauth_entry, data=data
-                    )
-                    await self.hass.config_entries.async_reload(
-                        self._reauth_entry.entry_id
-                    )
-                    return self.async_abort(reason="reauth_successful")
-
+            api_key, account, errors = await _check_key_input(
+                self.hass, user_input.get(CONF_API_KEY)
+            )
+            if account is not None and api_key is not None:
+                await self.async_set_unique_id(account.user_id)
+                self._abort_if_unique_id_configured()
                 return self.async_create_entry(
-                    title=f"Orion Sleep ({email or 'API key'})",
-                    data=data,
+                    title=account.title,
+                    data={CONF_AUTH_METHOD: AUTH_METHOD_API_KEY, CONF_API_KEY: api_key},
                 )
 
         return self.async_show_form(
-            step_id="api_key",
-            data_schema=vol.Schema({vol.Required(CONF_API_KEY): str}),
-            errors=errors,
-        )
-
-    async def _async_send_code(self, auth_value: str) -> ConfigFlowResult | None:
-        """Send verification code. Returns None on success, or a step result with errors."""
-        self._auth_value = auth_value.strip()
-
-        unique_id = self._auth_value.lower()
-        await self.async_set_unique_id(unique_id)
-        self._abort_if_unique_id_configured()
-
-        session = async_get_clientsession(self.hass)
-        client = OrionApiClient(session=session)
-
-        email = self._auth_value if self._auth_method == AUTH_METHOD_EMAIL else None
-        phone = self._auth_value if self._auth_method == AUTH_METHOD_PHONE else None
-        success = await client.request_auth_code(email=email, phone=phone)
-        if not success:
-            raise OrionConnectionError("API returned success=false")
-        return None
-
-    async def async_step_email(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Step 1a: User enters email address."""
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            try:
-                result = await self._async_send_code(user_input["email"])
-                if result is None:
-                    return await self.async_step_verify()
-            except OrionConnectionError:
-                errors["base"] = "cannot_connect"
-            except OrionApiError:
-                errors["base"] = "unknown"
-
-        return self.async_show_form(
-            step_id="email",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("email"): str,
-                }
-            ),
-            errors=errors,
-        )
-
-    async def async_step_phone(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Step 1b: User enters phone number."""
-        errors: dict[str, str] = {}
-        phone_default = ""
-
-        if user_input is not None:
-            raw = user_input.get("phone", "")
-            phone_default = raw
-            phone = _normalize_phone(raw)
-            if not _PHONE_RE.match(phone):
-                _LOGGER.debug(
-                    "Rejected phone number %r (normalized: %r) — must be 11 digits starting with 1",
-                    raw,
-                    phone,
-                )
-                errors["base"] = "invalid_phone"
-            else:
-                try:
-                    result = await self._async_send_code(phone)
-                    if result is None:
-                        return await self.async_step_verify()
-                except OrionConnectionError:
-                    errors["base"] = "cannot_connect"
-                except OrionApiError:
-                    errors["base"] = "unknown"
-
-        return self.async_show_form(
-            step_id="phone",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("phone", default=phone_default): str,
-                }
-            ),
-            errors=errors,
-        )
-
-    async def async_step_verify(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Step 2: User enters the verification code."""
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            code = user_input["code"].strip()
-
-            session = async_get_clientsession(self.hass)
-            client = OrionApiClient(session=session)
-
-            try:
-                email = (
-                    self._auth_value if self._auth_method == AUTH_METHOD_EMAIL else None
-                )
-                phone = (
-                    self._auth_value if self._auth_method == AUTH_METHOD_PHONE else None
-                )
-                tokens = await client.verify_auth_code(
-                    code=code, email=email, phone=phone
-                )
-            except OrionAuthError:
-                errors["base"] = "invalid_code"
-            except OrionConnectionError:
-                errors["base"] = "cannot_connect"
-            except OrionApiError:
-                errors["base"] = "unknown"
-            else:
-                data = {
-                    CONF_AUTH_METHOD: self._auth_method,
-                    CONF_AUTH_VALUE: self._auth_value,
-                    CONF_ACCESS_TOKEN: tokens["access_token"],
-                    CONF_REFRESH_TOKEN: tokens["refresh_token"],
-                    CONF_EXPIRES_AT: tokens["expires_at"],
-                }
-
-                if self._reauth_entry:
-                    self.hass.config_entries.async_update_entry(
-                        self._reauth_entry, data=data
-                    )
-                    await self.hass.config_entries.async_reload(
-                        self._reauth_entry.entry_id
-                    )
-                    return self.async_abort(reason="reauth_successful")
-
-                return self.async_create_entry(
-                    title=f"Orion Sleep ({self._auth_value})",
-                    data=data,
-                )
-
-        return self.async_show_form(
-            step_id="verify",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("code"): str,
-                }
-            ),
-            errors=errors,
+            step_id="user", data_schema=API_KEY_SCHEMA, errors=errors
         )
 
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
-        """Handle reauth triggered by ConfigEntryAuthFailed."""
-        self._reauth_entry = self.hass.config_entries.async_get_entry(
-            self.context["entry_id"]
-        )
-        self._auth_method = entry_data.get(CONF_AUTH_METHOD)
-        self._auth_value = entry_data.get(CONF_AUTH_VALUE)
-        if self._auth_method == AUTH_METHOD_API_KEY:
-            # API keys can't be refreshed — prompt for a freshly minted key.
-            return await self.async_step_api_key()
+        """Start reauth: the key is missing (migrated OTP entry) or refused."""
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Confirm reauth and send a new verification code."""
+        """Ask for a new API key and store it in the same entry."""
+        entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        if entry is None:
+            return self.async_abort(reason="reauth_failed")
+
         errors: dict[str, str] = {}
-
         if user_input is not None:
-            session = async_get_clientsession(self.hass)
-            client = OrionApiClient(session=session)
-
-            try:
-                email = (
-                    self._auth_value if self._auth_method == AUTH_METHOD_EMAIL else None
+            api_key, account, errors = await _check_key_input(
+                self.hass, user_input.get(CONF_API_KEY)
+            )
+            if account is not None and api_key is not None:
+                if _is_user_id(entry.unique_id):
+                    if entry.unique_id != account.user_id:
+                        return self.async_abort(reason="wrong_account")
+                elif entry.unique_id is not None:
+                    _LOGGER.debug(
+                        "Entry has a 1.x unique_id; not comparing it with the key's account"
+                    )
+                return self.async_update_reload_and_abort(
+                    entry,
+                    data_updates={
+                        CONF_API_KEY: api_key,
+                        CONF_AUTH_METHOD: AUTH_METHOD_API_KEY,
+                    },
                 )
-                phone = (
-                    self._auth_value if self._auth_method == AUTH_METHOD_PHONE else None
-                )
-                success = await client.request_auth_code(email=email, phone=phone)
-                if success:
-                    return await self.async_step_verify()
-                errors["base"] = "cannot_connect"
-            except OrionConnectionError:
-                errors["base"] = "cannot_connect"
-            except OrionApiError:
-                errors["base"] = "unknown"
 
         return self.async_show_form(
-            step_id="reauth_confirm",
-            data_schema=vol.Schema({}),
-            errors=errors,
+            step_id="reauth_confirm", data_schema=API_KEY_SCHEMA, errors=errors
         )
 
 
-# Transient partner-action selector values (never stored in options/data).
-_PARTNER_ACTION_KEEP = "keep"
-_PARTNER_ACTION_ADD = "add"
-_PARTNER_ACTION_REMOVE = "remove"
-_CONF_PARTNER_ACTION = "partner_action"
-
-
 class OrionSleepOptionsFlow(OptionsFlow):
-    """Handle options flow for Orion Sleep."""
+    """Polling intervals, left zone and the partner account's API key."""
 
     def __init__(self, config_entry: ConfigEntry) -> None:
         """Initialize options flow."""
         self._config_entry = config_entry
-        # Transient state used while the multi-step partner auth is in progress.
-        self._partner_auth_method: str | None = None
-        self._partner_auth_value: str | None = None
-        # Non-partner options submitted on the init step, held until partner
-        # auth completes so they can be committed together.
+        # Options from the init step, committed once the partner key is valid.
         self._pending_options: dict[str, Any] = {}
 
-    # ── Step 1: main options ──────────────────────────────────────────────────
+    def _has_partner(self) -> bool:
+        data = self._config_entry.data
+        return bool(data.get(CONF_PARTNER_API_KEY)) or bool(
+            data.get(CONF_PARTNER_KEY_REQUIRED)
+        )
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Show polling/insight/zone options plus a partner-account action."""
-        has_partner = (
-            CONF_PARTNER_ACCESS_TOKEN in self._config_entry.data
-            or CONF_PARTNER_API_KEY in self._config_entry.data
-        )
+        """Intervals, left zone and what to do with the partner account."""
+        has_partner = self._has_partner()
 
         if user_input is not None:
-            action = user_input.pop(_CONF_PARTNER_ACTION, _PARTNER_ACTION_KEEP)
+            options = dict(user_input)
+            action = options.pop(CONF_PARTNER_ACTION, PARTNER_ACTION_KEEP)
 
-            if action == _PARTNER_ACTION_REMOVE and has_partner:
+            if action == PARTNER_ACTION_SET:
+                self._pending_options = {**options, CONF_PARTNER_CONFIGURED: True}
+                return await self.async_step_partner_api_key()
+
+            if action == PARTNER_ACTION_REMOVE and has_partner:
                 new_data = {
-                    k: v
-                    for k, v in self._config_entry.data.items()
-                    if k
-                    not in {
-                        CONF_PARTNER_ACCESS_TOKEN,
-                        CONF_PARTNER_REFRESH_TOKEN,
-                        CONF_PARTNER_EXPIRES_AT,
-                        CONF_PARTNER_API_KEY,
-                        CONF_PARTNER_AUTH_METHOD,
-                        CONF_PARTNER_AUTH_VALUE,
-                    }
+                    key: value
+                    for key, value in self._config_entry.data.items()
+                    if key not in _PARTNER_DATA_KEYS
                 }
                 self.hass.config_entries.async_update_entry(
                     self._config_entry, data=new_data
                 )
                 return self.async_create_entry(
-                    data={**user_input, CONF_PARTNER_CONFIGURED: False}
+                    data={**options, CONF_PARTNER_CONFIGURED: False}
                 )
 
-            if action == _PARTNER_ACTION_ADD:
-                self._pending_options = {**user_input, CONF_PARTNER_CONFIGURED: True}
-                return await self.async_step_partner_method()
-
-            # keep — preserve existing partner state
             return self.async_create_entry(
-                data={**user_input, CONF_PARTNER_CONFIGURED: has_partner}
+                data={**options, CONF_PARTNER_CONFIGURED: has_partner}
             )
 
-        current_interval = self._config_entry.options.get(
-            CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
-        )
-        current_insights_days = self._config_entry.options.get(
-            CONF_INSIGHTS_DAYS, DEFAULT_INSIGHTS_DAYS
-        )
-        current_zone_left = self._config_entry.options.get(CONF_ZONE_LEFT, DEFAULT_ZONE_LEFT)
-
-        partner_actions: dict[str, str] = {
-            _PARTNER_ACTION_KEEP: (
-                "Partner configured — keep as-is" if has_partner else "No partner account"
-            ),
-            _PARTNER_ACTION_ADD: (
-                "Replace partner account" if has_partner else "Add partner account"
-            ),
-        }
+        current = self._config_entry.options
+        partner_actions = [PARTNER_ACTION_KEEP, PARTNER_ACTION_SET]
         if has_partner:
-            partner_actions[_PARTNER_ACTION_REMOVE] = "Remove partner account"
+            partner_actions.append(PARTNER_ACTION_REMOVE)
 
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
                 {
-                    vol.Required(CONF_SCAN_INTERVAL, default=current_interval): vol.All(
-                        vol.Coerce(int), vol.Range(min=60, max=3600)
+                    vol.Required(
+                        CONF_SCAN_INTERVAL,
+                        default=current.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+                    ): vol.All(
+                        vol.Coerce(int),
+                        vol.Range(min=MIN_SCAN_INTERVAL, max=MAX_SCAN_INTERVAL),
                     ),
                     vol.Required(
-                        CONF_INSIGHTS_DAYS, default=current_insights_days
-                    ): vol.All(vol.Coerce(int), vol.Range(min=1, max=30)),
+                        CONF_LIVE_SCAN_INTERVAL,
+                        default=current.get(
+                            CONF_LIVE_SCAN_INTERVAL, DEFAULT_LIVE_SCAN_INTERVAL
+                        ),
+                    ): vol.All(
+                        vol.Coerce(int),
+                        vol.Range(min=MIN_LIVE_SCAN_INTERVAL, max=MAX_LIVE_SCAN_INTERVAL),
+                    ),
                     vol.Required(
-                        CONF_ZONE_LEFT, default=current_zone_left
+                        CONF_ZONE_LEFT,
+                        default=current.get(CONF_ZONE_LEFT, DEFAULT_ZONE_LEFT),
                     ): vol.In({"zone_a": "Zone A", "zone_b": "Zone B"}),
                     vol.Required(
-                        _CONF_PARTNER_ACTION, default=_PARTNER_ACTION_KEEP
-                    ): vol.In(partner_actions),
-                }
-            ),
-        )
-
-    # ── Partner auth: method ──────────────────────────────────────────────────
-
-    async def async_step_partner_method(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Step P1: choose email, phone, or API key for the partner account."""
-        if user_input is not None:
-            self._partner_auth_method = user_input[CONF_AUTH_METHOD]
-            if self._partner_auth_method == AUTH_METHOD_EMAIL:
-                return await self.async_step_partner_email()
-            if self._partner_auth_method == AUTH_METHOD_API_KEY:
-                return await self.async_step_partner_api_key()
-            return await self.async_step_partner_phone()
-
-        return self.async_show_form(
-            step_id="partner_method",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(
-                        CONF_AUTH_METHOD, default=AUTH_METHOD_EMAIL
-                    ): vol.In(
-                        {
-                            AUTH_METHOD_EMAIL: "Email",
-                            AUTH_METHOD_PHONE: "Phone",
-                            AUTH_METHOD_API_KEY: "API key",
-                        }
+                        CONF_PARTNER_ACTION, default=PARTNER_ACTION_KEEP
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=partner_actions,
+                            translation_key=CONF_PARTNER_ACTION,
+                            mode=SelectSelectorMode.LIST,
+                        )
                     ),
                 }
             ),
         )
-
-    # ── Partner auth: API key ─────────────────────────────────────────────────
 
     async def async_step_partner_api_key(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Step P2c: collect and validate a partner API key, then finish.
-
-        Unlike the OTP partner path there is no verification code, so this step
-        validates the key, stores it, and commits the pending options directly.
-        """
+        """Ask for the partner's own API key, check it and store it."""
         errors: dict[str, str] = {}
-
         if user_input is not None:
-            api_key = user_input[CONF_API_KEY].strip()
-            session = async_get_clientsession(self.hass)
-            client = OrionApiClient(
-                session=session, access_token=api_key, is_api_key=True
+            api_key, account, errors = await _check_key_input(
+                self.hass, user_input.get(CONF_API_KEY)
             )
-            try:
-                user = await client.get_current_user()
-            except OrionAuthError:
-                errors["base"] = "invalid_api_key"
-            except OrionConnectionError:
-                errors["base"] = "cannot_connect"
-            except OrionApiError:
-                errors["base"] = "unknown"
-            else:
-                # Replacing an OTP partner? Drop the stale token keys so the two
-                # auth styles never coexist in entry.data for one partner.
+            if account is not None and api_key is not None:
                 new_data = {
-                    k: v
-                    for k, v in self._config_entry.data.items()
-                    if k
-                    not in {
-                        CONF_PARTNER_ACCESS_TOKEN,
-                        CONF_PARTNER_REFRESH_TOKEN,
-                        CONF_PARTNER_EXPIRES_AT,
-                    }
+                    key: value
+                    for key, value in self._config_entry.data.items()
+                    if key != CONF_PARTNER_KEY_REQUIRED
                 }
+                new_data[CONF_PARTNER_AUTH_METHOD] = AUTH_METHOD_API_KEY
+                new_data[CONF_PARTNER_API_KEY] = api_key
                 self.hass.config_entries.async_update_entry(
-                    self._config_entry,
-                    data={
-                        **new_data,
-                        CONF_PARTNER_AUTH_METHOD: AUTH_METHOD_API_KEY,
-                        CONF_PARTNER_AUTH_VALUE: (user.get("email") or "").strip(),
-                        CONF_PARTNER_API_KEY: api_key,
-                    },
+                    self._config_entry, data=new_data
                 )
                 return self.async_create_entry(data=self._pending_options)
 
         return self.async_show_form(
-            step_id="partner_api_key",
-            data_schema=vol.Schema({vol.Required(CONF_API_KEY): str}),
-            errors=errors,
-        )
-
-    # ── Partner auth: email ───────────────────────────────────────────────────
-
-    async def async_step_partner_email(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Step P2a: collect partner email and send verification code."""
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            self._partner_auth_value = user_input["email"].strip()
-            try:
-                session = async_get_clientsession(self.hass)
-                client = OrionApiClient(session=session)
-                await client.request_auth_code(email=self._partner_auth_value)
-                return await self.async_step_partner_verify()
-            except OrionConnectionError:
-                errors["base"] = "cannot_connect"
-            except OrionApiError:
-                errors["base"] = "unknown"
-
-        return self.async_show_form(
-            step_id="partner_email",
-            data_schema=vol.Schema({vol.Required("email"): str}),
-            errors=errors,
-        )
-
-    # ── Partner auth: phone ───────────────────────────────────────────────────
-
-    async def async_step_partner_phone(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Step P2b: collect partner phone and send verification code."""
-        errors: dict[str, str] = {}
-        phone_default = ""
-
-        if user_input is not None:
-            raw = user_input.get("phone", "")
-            phone_default = raw
-            phone = _normalize_phone(raw)
-            if not _PHONE_RE.match(phone):
-                errors["base"] = "invalid_phone"
-            else:
-                self._partner_auth_value = phone
-                try:
-                    session = async_get_clientsession(self.hass)
-                    client = OrionApiClient(session=session)
-                    await client.request_auth_code(phone=self._partner_auth_value)
-                    return await self.async_step_partner_verify()
-                except OrionConnectionError:
-                    errors["base"] = "cannot_connect"
-                except OrionApiError:
-                    errors["base"] = "unknown"
-
-        return self.async_show_form(
-            step_id="partner_phone",
-            data_schema=vol.Schema(
-                {vol.Required("phone", default=phone_default): str}
-            ),
-            errors=errors,
-        )
-
-    # ── Partner auth: verify code ─────────────────────────────────────────────
-
-    async def async_step_partner_verify(
-        self, user_input: dict[str, Any] | None = None
-    ) -> ConfigFlowResult:
-        """Step P3: verify partner code, store tokens, complete options."""
-        errors: dict[str, str] = {}
-
-        if user_input is not None:
-            code = user_input["code"].strip()
-            session = async_get_clientsession(self.hass)
-            client = OrionApiClient(session=session)
-            try:
-                email = (
-                    self._partner_auth_value
-                    if self._partner_auth_method == AUTH_METHOD_EMAIL
-                    else None
-                )
-                phone = (
-                    self._partner_auth_value
-                    if self._partner_auth_method == AUTH_METHOD_PHONE
-                    else None
-                )
-                tokens = await client.verify_auth_code(code=code, email=email, phone=phone)
-            except OrionAuthError:
-                errors["base"] = "invalid_code"
-            except OrionConnectionError:
-                errors["base"] = "cannot_connect"
-            except OrionApiError:
-                errors["base"] = "unknown"
-            else:
-                # Persist partner tokens in entry.data (not options — tokens
-                # are auth state, not user-visible settings). Drop any stale
-                # partner API key so an OTP partner never coexists with a key.
-                new_data = {
-                    k: v
-                    for k, v in self._config_entry.data.items()
-                    if k != CONF_PARTNER_API_KEY
-                }
-                self.hass.config_entries.async_update_entry(
-                    self._config_entry,
-                    data={
-                        **new_data,
-                        CONF_PARTNER_AUTH_METHOD: self._partner_auth_method,
-                        CONF_PARTNER_AUTH_VALUE: self._partner_auth_value,
-                        CONF_PARTNER_ACCESS_TOKEN: tokens["access_token"],
-                        CONF_PARTNER_REFRESH_TOKEN: tokens["refresh_token"],
-                        CONF_PARTNER_EXPIRES_AT: tokens["expires_at"],
-                    },
-                )
-                return self.async_create_entry(data=self._pending_options)
-
-        return self.async_show_form(
-            step_id="partner_verify",
-            data_schema=vol.Schema({vol.Required("code"): str}),
-            errors=errors,
+            step_id="partner_api_key", data_schema=API_KEY_SCHEMA, errors=errors
         )

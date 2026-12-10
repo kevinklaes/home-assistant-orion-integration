@@ -1,8 +1,7 @@
 """Hub health parsing for the Orion live-device payload.
 
 This module reads the hub-health fields out of a live payload (the
-WebSocket ``live_device.snapshot``/``live_device.update`` payload, or the
-unwrapped ``GET /v1/devices/{serial}/live`` body) and returns plain,
+official ``GET /v1/devices/{device_id}`` live-state answer) and returns plain,
 immutable snapshots that entity classes can display without further logic.
 
 It deliberately uses the standard library only and has no relative
