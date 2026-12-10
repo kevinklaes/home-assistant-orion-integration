@@ -167,3 +167,41 @@ def test_no_reverse_engineered_api(path: Path):
 
 def test_websocket_module_is_gone():
     assert not (COMPONENT_DIR / "websocket.py").exists()
+
+
+# orion_info.py (the command-line companion) reads through the same official
+# operations and keeps no trace of the old API.
+ORION_INFO_PATH = REPO_ROOT / "orion_info.py"
+
+
+def test_orion_info_paths_are_official(spec_operations):
+    spec_paths = {path for _, path in spec_operations}
+    tree = ast.parse(ORION_INFO_PATH.read_text(encoding="utf-8"))
+    inner = {
+        id(value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.JoinedStr)
+        for value in node.values
+    }
+    literals = set()
+    for node in ast.walk(tree):
+        if id(node) in inner or not isinstance(node, (ast.Constant, ast.JoinedStr)):
+            continue
+        text = _path_text(node)
+        if text is not None and text.startswith("/v1"):
+            literals.add(_normalise(text))
+    assert literals
+    assert sorted(literals - spec_paths) == []
+
+
+def test_orion_info_uses_the_official_api_only():
+    text = ORION_INFO_PATH.read_text(encoding="utf-8")
+    assert 'API_BASE_URL = "https://api.orionsleep.com"' in text
+    for needle in ("orionbed.com", "wss://", "/auth/", "/api-keys\"", ".orion_tokens"):
+        assert needle not in text, needle
+
+
+def test_old_spec_is_gone():
+    assert not (REPO_ROOT / "openapi.yaml").exists()
+    spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
+    assert spec["info"]["x-source"]["url"] == "https://docs.orionsleep.com/openapi.json"
