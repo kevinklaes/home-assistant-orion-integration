@@ -105,7 +105,7 @@ class OrionSleepConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Step 1c: User pastes a long-lived API key from the Orion web portal.
 
-        The key is validated by fetching the account profile (GET /v1/auth/me);
+        The key is validated by fetching the account profile (1.x profile call);
         the returned email is used as the unique_id/title so an account added
         via API key can't be duplicated by the OTP flow (or vice versa).
         """

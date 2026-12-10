@@ -1,36 +1,120 @@
-"""DataUpdateCoordinator for Orion Sleep."""
+"""DataUpdateCoordinator for Orion Sleep (official API, two cadences).
+
+The coordinator ticks at the live interval (option ``live_scan_interval``,
+default 30 s) and reads ``GET /v1/devices/{device_id}`` for each device. The
+slow data (device list, schedules, sleep configuration, insights and Orion
+Intelligence changes) is fetched only when ``scan_interval`` (default 600 s)
+has passed since the last slow poll.
+
+Request budget, one device, no partner, defaults: 2 live reads per minute +
+6 slow requests per 10 minutes, about 2.6 requests per minute. A partner key
+adds 5 slow requests per slow poll. Worst case at the option limits (10 s
+live, 60 s slow, partner): 6 + 11 = 17 per minute, under the 120 per minute
+account limit.
+
+Failure handling: each call is wrapped on its own and a failure keeps that
+key's previous value. A 429 pauses every request of that account until
+``Retry-After`` has passed. A 401 on the primary key raises
+``ConfigEntryAuthFailed`` (reauth); on the partner key it raises a Repairs
+issue and the primary keeps working.
+
+All response reading lives in ``parsing.py`` and ``hub_health.py``; the
+accessors here are thin wrappers so entities never read raw responses.
+"""
 
 from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, TypeVar
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
-from .api import OrionApiClient, OrionApiError, OrionAuthError, OrionConnectionError
+from . import parsing
+from .api import (
+    OrionApiClient,
+    OrionApiError,
+    OrionAuthError,
+    OrionRateLimitError,
+)
 from .const import (
-    CONF_INSIGHTS_DAYS,
+    CONF_LIVE_SCAN_INTERVAL,
     CONF_SCAN_INTERVAL,
-    DEFAULT_INSIGHTS_DAYS,
+    DEFAULT_LIVE_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    INSIGHTS_SESSION_DAYS,
+    INTELLIGENCE_CHANGES_LIMIT,
+    ISSUE_PARTNER_KEY_INVALID,
+    MAX_LIVE_SCAN_INTERVAL,
+    MAX_SCAN_INTERVAL,
+    MIN_LIVE_SCAN_INTERVAL,
+    MIN_SCAN_INTERVAL,
+    SCHEDULE_DAYS,
 )
 from .hub_health import HubHealth, RestartTracker, parse_hub_health
-from .util import dedupe_devices_by_id
-from .websocket import OrionWebSocketManager, OrionWsState
 
 _LOGGER = logging.getLogger(__name__)
 
 OrionConfigEntry = ConfigEntry  # ConfigEntry[OrionDataUpdateCoordinator]
 
+_T = TypeVar("_T")
+
+# Coordinator data keys. Partner twins carry the PARTNER_PREFIX.
+KEY_SCHEDULES = "schedules"
+KEY_SLEEP_CONFIGURATION = "sleep_configuration"
+KEY_INSIGHTS = "insights"
+KEY_INSIGHTS_SESSIONS = "insights_sessions"
+KEY_INTELLIGENCE = "intelligence_changes"
+PARTNER_PREFIX = "partner_"
+DATA_KEYS: tuple[str, ...] = (
+    KEY_SCHEDULES,
+    KEY_SLEEP_CONFIGURATION,
+    KEY_INSIGHTS,
+    KEY_INSIGHTS_SESSIONS,
+    KEY_INTELLIGENCE,
+)
+
+ACCOUNT_PRIMARY = "primary"
+ACCOUNT_PARTNER = "partner"
+
+# Topper sensors report 255 for heart/breath rate before the first reading.
+_SENSOR_SENTINEL = 255
+
+
+def _clamp(value: Any, default: int, low: int, high: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, number))
+
+
+def _key(name: str, partner: bool) -> str:
+    return f"{PARTNER_PREFIX}{name}" if partner else name
+
+
+class _StopAccount(Exception):
+    """Internal: stop sending for this account this tick.
+
+    Raised after a 429 (the account's back-off has started) and after a 401
+    on the partner key (its Repairs issue is open; the primary goes on).
+    """
+
+
+_FAILED = object()
+
 
 class OrionDataUpdateCoordinator(DataUpdateCoordinator[dict]):
-    """Fetch data from Orion API."""
+    """Poll Orion's official API at a live and a slow cadence."""
 
     config_entry: OrionConfigEntry
 
@@ -41,62 +125,60 @@ class OrionDataUpdateCoordinator(DataUpdateCoordinator[dict]):
         api_client: OrionApiClient,
         partner_api_client: OrionApiClient | None = None,
     ) -> None:
-        interval = config_entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+        options = config_entry.options
+        self.live_scan_interval = _clamp(
+            options.get(CONF_LIVE_SCAN_INTERVAL, DEFAULT_LIVE_SCAN_INTERVAL),
+            DEFAULT_LIVE_SCAN_INTERVAL,
+            MIN_LIVE_SCAN_INTERVAL,
+            MAX_LIVE_SCAN_INTERVAL,
+        )
+        self.scan_interval = _clamp(
+            options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+            DEFAULT_SCAN_INTERVAL,
+            MIN_SCAN_INTERVAL,
+            MAX_SCAN_INTERVAL,
+        )
         super().__init__(
             hass,
             _LOGGER,
-            name="orion_sleep",
+            name=DOMAIN,
             config_entry=config_entry,
-            update_interval=timedelta(seconds=interval),
+            update_interval=timedelta(seconds=self.live_scan_interval),
         )
         self.api_client = api_client
         self._partner_api_client = partner_api_client
-        # Snapshot of options at setup time; compared in _async_options_updated
-        # to avoid spurious reloads when entry.data changes (e.g. token refresh).
-        self.options: dict = dict(config_entry.options)
+        # Snapshot of options at setup time (compared on options change).
+        self.options: dict = dict(options)
+
+        # Device list (GET /v1/devices), refreshed once per slow poll.
         self.devices: list[dict] = []
-        # Live snapshots keyed by device id (UUID). Populated from
-        # GET /v1/devices/{serial}/live on each poll AND from
-        # live_device.{snapshot,update} frames on the per-device WebSocket.
-        # The WS stream supersedes the polled state between polls, giving
-        # realtime zone on/temp + status updates without waiting for the
-        # next REST poll. Note that biometric-derived fields like
-        # status.sensors.*.status_text (on-bed classification) lag the
-        # real event by ~30s–1min because the topper itself is slow to
-        # decide; the WS frame arrival is not the bottleneck there.
+        self.shared_with: list[dict] = []
+        # Live state per device id (GET /v1/devices/{device_id}).
         self.live_devices: dict[str, dict] = {}
-        # Per-device "last restart" trackers, fed only when a new live
-        # payload arrives (see _observe_hub_health).
+        # Paths of the first live answer per device after setup; decides
+        # which conditional live entities exist (see live_paths()).
+        self._setup_live_paths: dict[str, set[str] | None] = {}
+        # Per-device "last restart" trackers, fed once per new live answer.
         self._restart_trackers: dict[str, RestartTracker] = {}
-        self.user: dict = {}
-        self.user_id: str = ""
-        # Partner (second-side) account profile. Populated in _async_setup
-        # when a partner client is configured; the id keys into the partner
-        # account's own sleep-schedule response so we can expose per-phase
-        # temperature controls for the partner's side.
-        self.partner_user: dict = {}
-        self.partner_user_id: str = ""
-        # Partner account's view of the (shared) device list. Fetched each
-        # poll when a partner is configured so per-user state that the server
-        # scopes to the requesting account — currently the away/presence
-        # flag on zones[*].user — can be read for the partner side.
-        self.partner_devices: list[dict] = []
 
-        # Maps device serial_number -> UUID so the WS message handler
-        # (which only knows the serial) can key into live_devices.
-        self._serial_to_id: dict[str, str] = {}
+        # Account ids and time zones, from GET /v1/insights ("always your own").
+        self.user_id: str | None = None
+        self.partner_user_id: str | None = None
+        self._timezones: dict[bool, str | None] = {False: None, True: None}
+        # Cleared when the API refuses a future ``anchor`` (400 invalid).
+        self._insights_anchor_supported = True
 
-        # Live WebSocket manager — one connection per device serial.
-        self._ws_manager: OrionWebSocketManager = OrionWebSocketManager(
-            session=async_get_clientsession(hass),
-            api_client=api_client,
-            on_message=self._handle_ws_message,
-            on_state_change=self._handle_ws_state,
-        )
+        # Slow cadence and rate-limit back-off, on the monotonic clock.
+        self._last_slow_poll: float | None = None
+        self._last_partner_slow_poll: float | None = None
+        self._backoff_until = 0.0
+        self._partner_backoff_until = 0.0
+
+    # ── Partner ───────────────────────────────────────────────────────
 
     @property
     def has_partner(self) -> bool:
-        """Whether a partner (second-side) account is configured."""
+        """Whether a partner (second-side) API key is configured."""
         return self._partner_api_client is not None
 
     @property
@@ -104,505 +186,456 @@ class OrionDataUpdateCoordinator(DataUpdateCoordinator[dict]):
         """The partner account's API client, or None if not configured."""
         return self._partner_api_client
 
+    def _client(self, partner: bool) -> OrionApiClient | None:
+        return self._partner_api_client if partner else self.api_client
+
+    @property
+    def _partner_issue_id(self) -> str:
+        return f"{ISSUE_PARTNER_KEY_INVALID}_{self.config_entry.entry_id}"
+
+    def _partner_auth_failed(self) -> None:
+        _LOGGER.warning(
+            "Orion rejected the partner's API key (401); add a new partner key "
+            "in the integration options"
+        )
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            self._partner_issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_PARTNER_KEY_INVALID,
+        )
+
+    def _partner_auth_ok(self) -> None:
+        ir.async_delete_issue(self.hass, DOMAIN, self._partner_issue_id)
+
+    # ── Back-off ──────────────────────────────────────────────────────
+
+    def _backing_off(self, partner: bool, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        until = self._partner_backoff_until if partner else self._backoff_until
+        return now < until
+
+    def _start_backoff(self, retry_after: int, partner: bool) -> None:
+        until = time.monotonic() + max(int(retry_after), 1)
+        if partner:
+            self._partner_backoff_until = max(self._partner_backoff_until, until)
+        else:
+            self._backoff_until = max(self._backoff_until, until)
+        _LOGGER.warning(
+            "Orion API rate limit reached for the %s key; pausing requests for %s s",
+            ACCOUNT_PARTNER if partner else ACCOUNT_PRIMARY,
+            retry_after,
+        )
+
+    # ── Call wrapper for polling ──────────────────────────────────────
+
+    async def _fetch(
+        self,
+        label: str,
+        call: Callable[[], Awaitable[_T]],
+        *,
+        partner: bool = False,
+    ) -> _T | object:
+        """Run one polling call; return its result or ``_FAILED``.
+
+        429 starts the account's back-off and raises ``_StopAccount``; 401
+        raises ``ConfigEntryAuthFailed`` (primary) or opens the partner
+        Repairs issue and raises ``_StopAccount``; any other failure is
+        logged and keeps old data.
+        """
+        try:
+            result = await call()
+        except OrionRateLimitError as err:
+            self._start_backoff(err.retry_after, partner)
+            raise _StopAccount from err
+        except OrionAuthError as err:
+            if partner:
+                self._partner_auth_failed()
+                raise _StopAccount from err
+            raise ConfigEntryAuthFailed(f"Orion API key rejected ({label})") from err
+        except OrionApiError as err:
+            _LOGGER.warning("Orion: %s failed: %s", label, err)
+            return _FAILED
+        if partner:
+            self._partner_auth_ok()
+        return result
+
+    # ── Setup ─────────────────────────────────────────────────────────
+
     async def _async_setup(self) -> None:
-        """Load one-time data: user profile, device list."""
+        """Device list and account ids (from insights; no profile call)."""
         try:
-            self.user = await self.api_client.get_current_user()
-            self.user_id = self.user.get("id", "")
-            self.devices = dedupe_devices_by_id(await self.api_client.list_devices())
+            body = await self.api_client.list_devices()
         except OrionAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except (OrionApiError, OrionConnectionError) as err:
-            raise UpdateFailed(f"Error fetching initial data: {err}") from err
+            raise ConfigEntryAuthFailed("Orion API key rejected") from err
+        except OrionRateLimitError as err:
+            self._start_backoff(err.retry_after, False)
+            raise UpdateFailed(f"Orion API rate limited: {err}") from err
+        except OrionApiError as err:
+            if err.code == "unavailable":
+                _LOGGER.error(
+                    "Orion's official API is not available to this account yet "
+                    "(503 unavailable); setup will be retried"
+                )
+            raise UpdateFailed(f"Error fetching Orion devices: {err}") from err
+        self._apply_devices(body)
 
-        # Best-effort partner profile lookup. A partner auth failure must not
-        # block setup of the primary account, so failures are logged and the
-        # partner id is retried on the next poll (see _async_update_data).
+        try:
+            await self._learn_account(partner=False)
+        except _StopAccount:
+            pass
         if self._partner_api_client is not None:
-            await self._refresh_partner_user()
+            try:
+                await self._learn_account(partner=True)
+            except _StopAccount:
+                pass
+        self._fix_entry_unique_id()
 
-    async def _refresh_partner_user(self) -> None:
-        """Fetch the partner account's profile, tolerating failures."""
-        if self._partner_api_client is None:
+    async def _learn_account(self, partner: bool) -> None:
+        """Read ``user_id`` (and time zone) from a one-day insights call."""
+        client = self._client(partner)
+        if client is None:
             return
-        try:
-            self.partner_user = await self._partner_api_client.get_current_user()
-            self.partner_user_id = self.partner_user.get("id", "")
-        except OrionAuthError as err:
-            _LOGGER.warning(
-                "Orion partner account auth failed while fetching profile — "
-                "re-authentication required: %s",
-                err,
-            )
-        except (OrionApiError, OrionConnectionError) as err:
-            _LOGGER.warning("Failed to fetch partner profile: %s", err)
+        body = await self._fetch(
+            "insights (account id)",
+            lambda: client.get_insights(granularity="day", count=1),
+            partner=partner,
+        )
+        if body is not _FAILED:
+            self._note_account(body, partner)
+
+    def _note_account(self, body: Any, partner: bool) -> None:
+        if not isinstance(body, dict):
+            return
+        user_id = body.get("user_id")
+        if isinstance(user_id, str) and user_id:
+            if partner:
+                self.partner_user_id = user_id
+            else:
+                self.user_id = user_id
+        tz_name = body.get("timezone")
+        if isinstance(tz_name, str) and tz_name:
+            self._timezones[partner] = tz_name
+
+    def _fix_entry_unique_id(self) -> None:
+        """Give a migrated entry (``unique_id`` None) the account's user id."""
+        entry = self.config_entry
+        if entry.unique_id is not None or not self.user_id:
+            return
+        for other in self.hass.config_entries.async_entries(DOMAIN):
+            if other.entry_id != entry.entry_id and other.unique_id == self.user_id:
+                _LOGGER.debug(
+                    "Another Orion entry already uses this account's id; "
+                    "leaving this entry's unique_id unset"
+                )
+                return
+        self.hass.config_entries.async_update_entry(entry, unique_id=self.user_id)
+
+    def _apply_devices(self, body: Any) -> None:
+        self.devices = parsing.parse_devices(body)
+        self.shared_with = parsing.shared_with(body)
+        known = {d.get("id") for d in self.devices}
+        for device_id in list(self.live_devices):
+            if device_id not in known:
+                self.live_devices.pop(device_id, None)
+
+    # ── Polling ───────────────────────────────────────────────────────
+
+    def _slow_due(self, partner: bool, now: float) -> bool:
+        last = self._last_partner_slow_poll if partner else self._last_slow_poll
+        return last is None or now - last >= self.scan_interval
 
     async def _async_update_data(self) -> dict:
-        """Poll mutable state."""
-        try:
-            await self.api_client.ensure_valid_token()
-        except OrionAuthError as err:
-            _LOGGER.error(
-                "Orion authentication failed during token refresh — "
-                "re-authentication required: %s",
-                err,
-            )
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except (OrionApiError, OrionConnectionError) as err:
-            raise UpdateFailed(f"Error refreshing token: {err}") from err
+        """One live tick, plus the slow poll when it is due."""
+        data: dict = {key: None for key in DATA_KEYS}
+        data.update({_key(key, True): None for key in DATA_KEYS})
+        if self.data:
+            data.update(self.data)
 
-        data: dict = {
-            "schedules": {},
-            "insights": {},
-            "insights_v3": {},
-            "partner_insights": {},
-            "partner_insights_v3": {},
-            "partner_schedules": {},
-        }
-
-        # Re-fetch devices each poll so zone/user changes surface.
-        try:
-            self.devices = dedupe_devices_by_id(await self.api_client.list_devices())
-        except OrionAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except (OrionApiError, OrionConnectionError) as err:
-            _LOGGER.warning("Failed to refresh device list: %s", err)
-
-        # Rebuild the serial -> UUID map and sync the WS connections to
-        # the current device list. Starting the WS manager here (rather
-        # than in _async_setup) means it survives account topology
-        # changes (devices added/removed) without a full reload.
-        self._serial_to_id = {
-            d["serial_number"]: d["id"]
-            for d in self.devices
-            if d.get("serial_number") and d.get("id")
-        }
-        self._ws_manager.sync_to_serials(list(self._serial_to_id.keys()))
-
-        # Fetch the live snapshot for each device (zone on/temp + status).
-        # GET /v1/devices does NOT include the `on` field; GET /v1/devices/
-        # {serial}/live does. The /live path uses serial_number, not UUID.
-        #
-        # We still poll /live even with the WS in place — the WS is best-
-        # effort and the periodic REST fetch guarantees the entities have
-        # fresh state if the socket ever drops between polls. When the WS
-        # is healthy the coordinator state is kept up to date by
-        # async_set_updated_data from _handle_ws_message, so users don't
-        # wait for the next poll to see their toggles reflected.
-        new_live: dict[str, dict] = {}
-        for device in self.devices:
-            dev_id = device.get("id")
-            serial = device.get("serial_number")
-            if not dev_id or not serial:
-                continue
-            # Keep any WS-provided state until the REST fetch replaces it
-            # — this avoids a flash of stale data between polls.
-            if dev_id in self.live_devices and self._ws_manager.is_fresh(serial):
-                new_live[dev_id] = self.live_devices[dev_id]
-                continue
+        if not self._backing_off(False):
             try:
-                new_live[dev_id] = await self.api_client.get_live_device(serial)
-                self._observe_hub_health(dev_id, new_live[dev_id])
-            except OrionAuthError as err:
-                raise ConfigEntryAuthFailed(str(err)) from err
-            except (OrionApiError, OrionConnectionError) as err:
-                _LOGGER.warning("Failed to fetch live state for %s: %s", serial, err)
-                # Preserve whatever we already had rather than blanking it.
-                if dev_id in self.live_devices:
-                    new_live[dev_id] = self.live_devices[dev_id]
-        self.live_devices = new_live
+                await self._poll_live()
+                if self._slow_due(False, time.monotonic()):
+                    await self._poll_slow(data, partner=False)
+                    self._last_slow_poll = time.monotonic()
+            except _StopAccount:
+                pass
 
-        try:
-            data["schedules"] = await self.api_client.get_sleep_schedules()
-        except OrionAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except (OrionApiError, OrionConnectionError) as err:
-            _LOGGER.warning("Failed to fetch sleep schedules: %s", err)
+        if self._partner_api_client is not None and not self._backing_off(True):
+            if self._slow_due(True, time.monotonic()):
+                try:
+                    await self._poll_slow(data, partner=True)
+                except _StopAccount:
+                    pass
+                # After a partner 401 wait a full slow interval before trying
+                # again; after a 429 retry as soon as the back-off ends.
+                if not self._backing_off(True):
+                    self._last_partner_slow_poll = time.monotonic()
 
-        insights_days = self.config_entry.options.get(
-            CONF_INSIGHTS_DAYS, DEFAULT_INSIGHTS_DAYS
-        )
-        try:
-            data["insights"] = await self.api_client.get_insights(days=insights_days)
-        except OrionAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except (OrionApiError, OrionConnectionError) as err:
-            _LOGGER.warning("Failed to fetch insights: %s", err)
-
-        try:
-            data["insights_v3"] = await self.api_client.get_insights_v3()
-        except OrionAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except (OrionApiError, OrionConnectionError) as err:
-            _LOGGER.warning("Failed to fetch v3 insights: %s", err)
-
-        if self._partner_api_client is not None:
-            try:
-                await self._partner_api_client.ensure_valid_token()
-                # Recover the partner id if the setup-time lookup failed.
-                if not self.partner_user_id:
-                    await self._refresh_partner_user()
-                data["partner_insights"] = await self._partner_api_client.get_insights(
-                    days=insights_days
-                )
-                data["partner_insights_v3"] = (
-                    await self._partner_api_client.get_insights_v3()
-                )
-                data["partner_schedules"] = (
-                    await self._partner_api_client.get_sleep_schedules()
-                )
-                self.partner_devices = dedupe_devices_by_id(
-                    await self._partner_api_client.list_devices()
-                )
-            except OrionAuthError as err:
-                _LOGGER.warning(
-                    "Orion partner account auth failed — re-authentication required: %s",
-                    err,
-                )
-            except (OrionApiError, OrionConnectionError) as err:
-                _LOGGER.warning("Failed to fetch partner data: %s", err)
-
+        if self.data is None and not self.devices and not self.live_devices:
+            raise UpdateFailed("No data from the Orion API yet")
         return data
 
-    def get_latest_session(self) -> dict | None:
-        """Get the most recent sleep session from the primary insights data."""
-        return self._latest_session_from("insights")
-
-    def get_partner_latest_session(self) -> dict | None:
-        """Get the most recent sleep session from the partner insights data.
-
-        Returns None when no partner is configured or the partner insights
-        haven't loaded yet.
-        """
-        if not self.has_partner:
-            return None
-        return self._latest_session_from("partner_insights")
-
-    def _latest_session_from(self, source_key: str) -> dict | None:
-        """Get the most recent session from a given insights source."""
-        insights = (self.data or {}).get(source_key, {})
-        insights_data = insights.get("data", {})
-        if not insights_data:
-            return None
-
-        # Iterate dates in reverse chronological order
-        for date_key in sorted(insights_data.keys(), reverse=True):
-            day_data = insights_data[date_key]
-            sessions = day_data.get("sessions", [])
-            if sessions:
-                return sessions[-1]
-        return None
-
-    def get_consistency_metric(self) -> dict | None:
-        """Get the day granularity's latest consistency metric (primary account)."""
-        return self._latest_v3_day_metric("insights_v3", "consistency")
-
-    def get_partner_consistency_metric(self) -> dict | None:
-        """Get the day granularity's latest consistency metric (partner account).
-
-        Returns None when no partner is configured or the partner insights
-        haven't loaded yet.
-        """
-        if not self.has_partner:
-            return None
-        return self._latest_v3_day_metric("partner_insights_v3", "consistency")
-
-    def get_latest_session_for_zone(self, zone_id: str) -> dict | None:
-        """Get the most recent sleep session for a specific zone.
-
-        Checks the primary account's insights first, then the partner account's.
-        Primary and partner each cover their own zone, so in practice only one
-        source will have a match for any given zone_id.
-        """
-        for source_key in ("insights", "partner_insights"):
-            insights_data = (self.data or {}).get(source_key, {}).get("data", {})
-            if not insights_data:
+    async def _poll_live(self) -> None:
+        for device in self.devices:
+            device_id = device.get("id")
+            if not isinstance(device_id, str) or not device_id:
                 continue
-            for date_key in sorted(insights_data.keys(), reverse=True):
-                day_data = insights_data[date_key]
-                for session in reversed(day_data.get("sessions", [])):
-                    if session.get("zone_id") == zone_id:
-                        # score lives at the day level, not the session level
-                        return {**session, "score": day_data.get("score")}
-        return None
-
-    def get_breathing_disturbances(self) -> dict | None:
-        """Get the latest day's breathing_disturbances metric from v3 insights."""
-        return self._latest_v3_day_metric("insights_v3", "breathing_disturbances")
-
-    def get_partner_breathing_disturbances(self) -> dict | None:
-        """Get the latest day's breathing_disturbances metric for the partner.
-
-        Returns None when no partner is configured or the partner's v3
-        insights haven't loaded yet.
-        """
-        if not self.has_partner:
-            return None
-        return self._latest_v3_day_metric("partner_insights_v3", "breathing_disturbances")
-
-    def get_sleep_debt_metric(self) -> dict | None:
-        """Get the day granularity's latest sleep_debt metric (primary account)."""
-        return self._latest_v3_day_metric("insights_v3", "sleep_debt")
-
-    def get_partner_sleep_debt_metric(self) -> dict | None:
-        """Get the day granularity's latest sleep_debt metric (partner account).
-
-        Returns None when no partner is configured or the partner's v3
-        insights haven't loaded yet.
-        """
-        if not self.has_partner:
-            return None
-        return self._latest_v3_day_metric("partner_insights_v3", "sleep_debt")
-
-    def _latest_v3_day_metric(self, source_key: str, metric: str) -> dict | None:
-        """Get a named metric block from the latest day period of a v3 insights source.
-
-        Returns None when the account has no active subscription (the API
-        still answers but the trend metrics aren't computed) or when the
-        metric's own ``state`` is ``"empty"`` (no data for the period), so
-        the backing sensors read unknown rather than a stale envelope.
-        """
-        source = (self.data or {}).get(source_key, {})
-        if source.get("has_subscription") is False:
-            return None
-        day_data = source.get("granularities", {}).get("day", {}).get("data", {})
-        if not day_data:
-            return None
-        latest_key = sorted(day_data.keys(), reverse=True)[0]
-        metric_data = day_data[latest_key].get("metrics", {}).get(metric)
-        if isinstance(metric_data, dict) and metric_data.get("state") == "empty":
-            return None
-        return metric_data
-
-    def get_weekly_insights(self) -> dict | None:
-        """Get the most recent week-granularity period from v3 insights."""
-        return self._latest_v3_period("insights_v3", "week")
-
-    def get_monthly_insights(self) -> dict | None:
-        """Get the most recent month-granularity period from v3 insights."""
-        return self._latest_v3_period("insights_v3", "month")
-
-    def get_partner_weekly_insights(self) -> dict | None:
-        """Get the most recent week-granularity period for the partner.
-
-        Returns None when no partner is configured or the partner's v3
-        insights haven't loaded yet.
-        """
-        if not self.has_partner:
-            return None
-        return self._latest_v3_period("partner_insights_v3", "week")
-
-    def get_partner_monthly_insights(self) -> dict | None:
-        """Get the most recent month-granularity period for the partner.
-
-        Returns None when no partner is configured or the partner's v3
-        insights haven't loaded yet.
-        """
-        if not self.has_partner:
-            return None
-        return self._latest_v3_period("partner_insights_v3", "month")
-
-    def _latest_v3_period(self, source_key: str, granularity: str) -> dict | None:
-        """Get the full latest period dict for a v3 insights granularity.
-
-        Unlike `_latest_v3_day_metric`, this returns the whole period
-        (overview + all 8 metrics), needed by the week/month trend sensors
-        that summarize the period rather than track a single metric.
-        Period keys are ISO dates for day/week (week key = the week's
-        start date) and "YYYY-MM" for month — both sort correctly as
-        plain strings, so no date parsing is needed.
-        """
-        period_data = (
-            (self.data or {})
-            .get(source_key, {})
-            .get("granularities", {})
-            .get(granularity, {})
-            .get("data", {})
-        )
-        if not period_data:
-            return None
-        latest_key = sorted(period_data.keys(), reverse=True)[0]
-        return period_data[latest_key]
-
-    def get_zone_live(self, device_id: str, zone_id: str) -> dict | None:
-        """Return the live setpoint dict for a specific zone, or None.
-
-        Reads from ``payload.zones[]`` (user intent: on/temp setpoints).
-        For the measured temperature and thermal state, use
-        ``get_zone_measured`` instead.
-        """
-        live = self.live_devices.get(device_id)
-        if not live:
-            return None
-        for zone in live.get("zones", []):
-            if zone.get("id") == zone_id:
-                return zone
-        return None
-
-    def get_zone_measured(self, device_id: str, zone_id: str) -> dict | None:
-        """Return the measured zone state dict for a specific zone, or None.
-
-        Reads from ``payload.status.zones[]`` (what the hardware actually
-        measures: temp in °C and thermal_state). Distinct from the setpoint
-        returned by ``get_zone_live``.
-        """
-        live = self.live_devices.get(device_id)
-        if not live:
-            return None
-        for zone in (live.get("status") or {}).get("zones", []):
-            if zone.get("id") == zone_id:
-                return zone
-        return None
-
-    def get_today_schedule(self) -> dict | None:
-        """Get today's sleep schedule for the current user."""
-        schedules = (self.data or {}).get("schedules", {})
-        today = schedules.get("today_sleep_schedule", {})
-        return today.get(self.user_id)
-
-    def get_partner_today_schedule(self) -> dict | None:
-        """Get today's sleep schedule for the partner (second-side) user.
-
-        Reads from the partner account's own ``/v1/sleep-schedules`` response,
-        keyed by the partner's user id. Returns None when no partner is
-        configured or the partner data hasn't loaded yet.
-        """
-        if not self.partner_user_id:
-            return None
-        schedules = (self.data or {}).get("partner_schedules", {})
-        today = schedules.get("today_sleep_schedule", {})
-        return today.get(self.partner_user_id)
-
-    def get_recommendations(self) -> list | None:
-        """Get Orion Intelligence temperature recommendations for the current user.
-
-        Reads ``response.recommendations.{user_id}`` from the same
-        ``/v1/sleep-schedules`` payload already polled for schedules — this
-        map was added to the live response around the 2026-07 "Orion
-        Intelligence" rollout (see AGENTS.md). Returns ``None`` (unavailable)
-        when the ``recommendations`` key is absent from the response
-        entirely (e.g. account/subscription doesn't support the feature),
-        and ``[]`` when the key is present but empty (subscribed, no
-        recommendation pending right now) — both observed as valid API
-        states, distinguished so entities can tell "unsupported" apart from
-        "supported, nothing to show".
-        """
-        schedules = (self.data or {}).get("schedules", {})
-        if "recommendations" not in schedules:
-            return None
-        return schedules.get("recommendations", {}).get(self.user_id) or []
-
-    def get_partner_recommendations(self) -> list | None:
-        """Get Orion Intelligence temperature recommendations for the partner.
-
-        Same semantics as :meth:`get_recommendations`, read from the
-        partner account's own ``/v1/sleep-schedules`` response. Returns
-        ``None`` when no partner is configured.
-        """
-        if not self.has_partner:
-            return None
-        schedules = (self.data or {}).get("partner_schedules", {})
-        if "recommendations" not in schedules:
-            return None
-        return schedules.get("recommendations", {}).get(self.partner_user_id) or []
-
-    def get_all_schedules(self) -> list[dict]:
-        """Get all schedule entries for the current user."""
-        schedules = (self.data or {}).get("schedules", {})
-        all_schedules = schedules.get("schedules", {})
-        return all_schedules.get(self.user_id, [])
-
-    def is_any_schedule_active(self) -> bool:
-        """Check if any schedule day has bedtime_is_active set."""
-        for sched in self.get_all_schedules():
-            if sched.get("bedtime_is_active"):
-                return True
-        return False
-
-    # ── WebSocket integration ─────────────────────────────────────────
-
-    @callback
-    def _handle_ws_message(
-        self, serial: str, msg_type: str, payload: dict[str, Any]
-    ) -> None:
-        """Merge a ``live_device.{snapshot,update}`` frame into state.
-
-        Called from the WS receive loop. Both event types carry the same
-        payload shape, so we treat them identically: the payload IS the
-        new live state for the device. We also extract the today's
-        schedule timeline when present, since it arrives only via WS.
-        """
-        if msg_type not in ("live_device.snapshot", "live_device.update"):
-            # Any new event type we haven't accounted for — log once so
-            # we know to update openapi.yaml / AGENTS.md.
-            _LOGGER.debug(
-                "Orion WS unexpected event type=%s serial=%s keys=%s",
-                msg_type,
-                serial,
-                list(payload.keys()),
+            state = await self._fetch(
+                "live state",
+                lambda device_id=device_id: self.api_client.get_device_state(device_id),
             )
+            if state is _FAILED or not isinstance(state, dict):
+                continue  # keep the previous state
+            self.live_devices[device_id] = state
+            self._observe_hub_health(device_id, state)
+            if device_id not in self._setup_live_paths:
+                self._setup_live_paths[device_id] = parsing.live_paths(state)
+
+    async def _poll_slow(self, data: dict, *, partner: bool) -> None:
+        """Slow data of one account; a failed call keeps its previous value."""
+        client = self._client(partner)
+        if client is None:
             return
 
-        dev_id = self._serial_to_id.get(serial)
-        if not dev_id:
-            _LOGGER.debug("Orion WS message for unknown serial %s; ignoring", serial)
+        if not partner:
+            body = await self._fetch("device list", client.list_devices)
+            if body is not _FAILED:
+                self._apply_devices(body)
+        if (self.partner_user_id if partner else self.user_id) is None:
+            await self._learn_account(partner)
+
+        user_id = self.partner_user_id if partner else self.user_id
+        result = await self._fetch(
+            "schedules",
+            lambda: client.get_schedules(user_id=user_id, days=SCHEDULE_DAYS),
+            partner=partner,
+        )
+        if result is not _FAILED:
+            data[_key(KEY_SCHEDULES, partner)] = result
+
+        result = await self._fetch(
+            "sleep configuration", client.get_sleep_configuration, partner=partner
+        )
+        if result is not _FAILED:
+            data[_key(KEY_SLEEP_CONFIGURATION, partner)] = result
+
+        result = await self._fetch(
+            "insights", lambda: self._get_insights(client, partner), partner=partner
+        )
+        if result is not _FAILED:
+            data[_key(KEY_INSIGHTS, partner)] = result
+            self._note_account(result, partner)
+
+        result = await self._fetch(
+            "insights sessions",
+            lambda: self._get_insights(
+                client,
+                partner,
+                granularity="day",
+                count=INSIGHTS_SESSION_DAYS,
+                include_all_sessions=True,
+            ),
+            partner=partner,
+        )
+        if result is not _FAILED:
+            data[_key(KEY_INSIGHTS_SESSIONS, partner)] = result
+
+        result = await self._fetch(
+            "intelligence changes",
+            lambda: client.list_intelligence_changes(limit=INTELLIGENCE_CHANGES_LIMIT),
+            partner=partner,
+        )
+        if result is not _FAILED:
+            data[_key(KEY_INTELLIGENCE, partner)] = result
+
+    def _insights_anchor(self, partner: bool) -> str:
+        """Tomorrow's date in the account's time zone (HA's before the first answer).
+
+        A night that starts in the evening is filed under the next calendar
+        day, so anchoring on tomorrow covers both last night and tonight.
+        """
+        tz = None
+        tz_name = self._timezones.get(partner) or self._timezones.get(False)
+        if tz_name:
+            try:
+                tz = ZoneInfo(tz_name)
+            except (ZoneInfoNotFoundError, ValueError):
+                tz = None
+        now = dt_util.now(tz) if tz is not None else dt_util.now()
+        return (now.date() + timedelta(days=1)).isoformat()
+
+    async def _get_insights(
+        self, client: OrionApiClient, partner: bool, **kwargs: Any
+    ) -> dict:
+        """``get_insights`` with anchor = tomorrow; without it if refused.
+
+        If the API answers 400 ``invalid`` to the anchor, anchors are switched
+        off for this setup and the call is retried once without one.
+        """
+        if not self._insights_anchor_supported:
+            return await client.get_insights(**kwargs)
+        try:
+            return await client.get_insights(
+                anchor=self._insights_anchor(partner), **kwargs
+            )
+        except OrionApiError as err:
+            if (
+                isinstance(err, (OrionAuthError, OrionRateLimitError))
+                or err.status != 400
+                or err.code != "invalid"
+            ):
+                raise
+            _LOGGER.info(
+                "Orion refused a future insights anchor; using the API's default day"
+            )
+            self._insights_anchor_supported = False
+            return await client.get_insights(**kwargs)
+
+    # ── Writes (used by entities) ─────────────────────────────────────
+
+    async def async_write(
+        self,
+        action: str,
+        call: Callable[[], Awaitable[_T]],
+        *,
+        partner: bool = False,
+    ) -> _T:
+        """Run one write for an entity and turn API errors into HA errors.
+
+        429 also pauses polling of that account (the budget is shared, design
+        review R3); 401 starts reauth (primary) or opens the partner Repairs
+        issue. Messages hold the action and the error code only.
+        """
+        if self._backing_off(partner):
+            wait = (
+                self._partner_backoff_until if partner else self._backoff_until
+            ) - time.monotonic()
+            raise HomeAssistantError(
+                f"{action}: Orion API rate limit reached; retry in {max(int(wait), 1)} s"
+            )
+        try:
+            return await call()
+        except OrionRateLimitError as err:
+            self._start_backoff(err.retry_after, partner)
+            raise HomeAssistantError(
+                f"{action}: Orion API rate limit reached; retry in {err.retry_after} s"
+            ) from err
+        except OrionAuthError as err:
+            if partner:
+                self._partner_auth_failed()
+            else:
+                self.config_entry.async_start_reauth(self.hass)
+            raise HomeAssistantError(f"{action}: Orion API key rejected") from err
+        except OrionApiError as err:
+            code = err.code or (str(err.status) if err.status else "connection error")
+            raise HomeAssistantError(f"{action} failed: {code}") from err
+
+    def _push(self) -> None:
+        self.async_set_updated_data(dict(self.data or {}))
+
+    async def async_apply_zones(self, device_id: str, answer: Any) -> None:
+        """Store the zones of a ``set_zone``/``set_zones`` answer."""
+        self.live_devices[device_id] = parsing.merge_zone_update(
+            self.live_devices.get(device_id), answer
+        )
+        self._push()
+
+    async def async_apply_settings(self, device_id: str, answer: Any) -> None:
+        """Store ``led_brightness``/``quiet_mode`` from a settings answer."""
+        self.live_devices[device_id] = parsing.merge_settings_update(
+            self.live_devices.get(device_id), answer
+        )
+        self._push()
+
+    async def async_apply_schedules(self, answer: Any, partner: bool = False) -> None:
+        """Store the schedule a ``PUT /v1/schedules`` answer returns."""
+        changed = answer.get("schedules") if isinstance(answer, dict) else None
+        if not isinstance(changed, dict) or not changed:
             return
+        key = _key(KEY_SCHEDULES, partner)
+        current = dict((self.data or {}).get(key) or {})
+        stored = dict(current.get("schedules") or {})
+        stored.update(changed)
+        current["schedules"] = stored
+        data = dict(self.data or {})
+        data[key] = current
+        self.async_set_updated_data(data)
 
-        # Merge in place so any fields present in the prior snapshot that
-        # aren't repeated in this frame are preserved. In practice the
-        # server includes the full payload every time, so this is mostly
-        # a belt-and-suspenders guard.
-        previous = self.live_devices.get(dev_id, {})
-        merged = {**previous, **payload}
-        self.live_devices[dev_id] = merged
-        self._observe_hub_health(dev_id, merged)
+    async def async_refresh_sleep_configuration(self, partner: bool = False) -> None:
+        """Re-read the sleep configuration after an away toggle."""
+        client = self._client(partner)
+        if client is None:
+            return
+        body = await self.async_write(
+            "Read sleep configuration", client.get_sleep_configuration, partner=partner
+        )
+        data = dict(self.data or {})
+        data[_key(KEY_SLEEP_CONFIGURATION, partner)] = body
+        self.async_set_updated_data(data)
 
-        # Stash the timeline (today's scheduled actions) on the coordinator
-        # data so sensors can read it without polling /v1/sleep-schedules
-        # more aggressively. Only live_device.update carries this field.
-        if msg_type == "live_device.update" and "timeline" in payload:
-            data = dict(self.data or {})
-            timelines = dict(data.get("ws_timelines", {}))
-            timelines[dev_id] = payload.get("timeline") or []
-            data["ws_timelines"] = timelines
-            self.async_set_updated_data(data)
-        else:
-            # Snapshot — no timeline, still push so entities re-render.
-            # async_set_updated_data is a no-op if called with the same
-            # dict reference, so build a shallow copy.
-            data = dict(self.data or {})
-            self.async_set_updated_data(data)
+    # ── Accessors: devices and live state ─────────────────────────────
 
-    @callback
-    def _handle_ws_state(self, serial: str, state: str) -> None:
-        """Log WS connection-state transitions for diagnostics."""
-        _LOGGER.debug("Orion WS %s -> %s", serial, state)
+    def device(self, device_id: str) -> dict | None:
+        """The device-list entry for a device id."""
+        for device in self.devices:
+            if device.get("id") == device_id:
+                return device
+        return None
 
-    def ws_state(self, serial: str) -> str:
-        """Return the current WS state for a device (for diagnostics)."""
-        return self._ws_manager.state(serial)
+    def live_paths(self, device_id: str) -> set[str] | None:
+        """Paths of the first live answer after setup, or ``None``.
 
-    def ws_last_message_at(self, serial: str) -> float:
-        """Monotonic timestamp of the most recent WS frame, or 0."""
-        return self._ws_manager.last_message_at(serial)
+        ``None`` (create every conditional entity, retire none) when no
+        answer arrived or the hub was not online (design review R1).
+        """
+        return self._setup_live_paths.get(device_id)
 
-    async def async_shutdown(self) -> None:
-        """Stop the WS manager before the coordinator is disposed."""
-        await self._ws_manager.async_stop()
-        await super().async_shutdown()
+    def zone_setpoint(self, device_id: str, zone_id: str) -> dict | None:
+        """``{temp, on, thermal_relief}`` of a zone (user intent)."""
+        return parsing.zone_setpoints(self.live_devices.get(device_id)).get(zone_id)
 
-    # ── Hub health (parsed from the live payload) ─────────────────────
-    #
-    # All parsing lives in hub_health.py (no Home Assistant imports, unit
-    # tested by path). Entities read hub health only through these
-    # accessors.
+    def zone_measured(self, device_id: str, zone_id: str) -> dict | None:
+        """``{temp, thermal_state}`` of a zone as the hub measures it."""
+        return parsing.zone_measured(self.live_devices.get(device_id)).get(zone_id)
+
+    def zone_thermal_state(self, device_id: str, zone_id: str) -> str | None:
+        """Thermal state of a zone (e.g. ``standby``) when the hub reports it."""
+        measured = self.zone_measured(device_id, zone_id)
+        return measured.get("thermal_state") if measured else None
+
+    def is_device_on(self, device_id: str) -> bool | None:
+        """``True`` when every zone is on, ``False`` when any is off."""
+        return parsing.all_zones_on(self.live_devices.get(device_id))
+
+    def _live_value(self, device_id: str, key: str) -> Any:
+        state = self.live_devices.get(device_id)
+        return state.get(key) if isinstance(state, dict) else None
+
+    def led_brightness(self, device_id: str) -> int | float | None:
+        value = self._live_value(device_id, "led_brightness")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return value
+
+    def quiet_mode(self, device_id: str) -> bool | None:
+        value = self._live_value(device_id, "quiet_mode")
+        return value if isinstance(value, bool) else None
+
+    def water_fill(self, device_id: str) -> str | None:
+        value = self._live_value(device_id, "water_fill")
+        return value if isinstance(value, str) and value else None
+
+    # ── Accessors: hub health ─────────────────────────────────────────
 
     def hub_health(self, device_id: str) -> HubHealth:
-        """Return the hub-health snapshot for a device's latest live payload."""
+        """Hub-health snapshot of the device's latest live state."""
         return parse_hub_health(self.live_devices.get(device_id))
 
     def hub_last_restart(self, device_id: str) -> datetime | None:
-        """Return the derived last-restart time as an aware UTC datetime."""
+        """Derived last-restart time as an aware UTC datetime."""
         tracker = self._restart_trackers.get(device_id)
         if tracker is None or tracker.restart_at is None:
             return None
@@ -612,184 +645,128 @@ class OrionDataUpdateCoordinator(DataUpdateCoordinator[dict]):
             return None
 
     def _observe_hub_health(self, device_id: str, live: Any) -> None:
-        """Feed a newly arrived live payload to the device's restart tracker.
+        """Feed a newly arrived live state to the device's restart tracker.
 
-        Called only where a new payload arrives (WS frame, successful REST
-        fetch). Never on paths that keep an old payload: observing an old
-        uptime against a newer clock would move the derived time forward.
+        Called once per new answer only: observing an old uptime against a
+        newer clock would move the derived time forward.
         """
         health = parse_hub_health(live)
         tracker = self._restart_trackers.setdefault(device_id, RestartTracker())
         tracker.observe(health.uptime_seconds, health.online, time.time())
 
-    # ── Live per-sensor helpers (fed by the WebSocket stream) ─────────
+    # ── Accessors: topper sensors (status.sensors.sensorN) ────────────
     #
-    # ``live_device.{snapshot,update}`` payloads expose two in-topper
-    # sensors at ``status.sensors.sensor1`` and ``status.sensors.sensor2``.
-    # The zone->sensor mapping (sensor1 ~ zone_a vs. zone_b) has not yet
-    # been verified on the wire, so we key on the raw sensor name and let
-    # the user map them to sides in their automations.
-    #
-    # Observed payload shape (see openapi.yaml WsSensor):
-    #   status, status_text, heart_rate, breath_rate, sign_of_asleep,
-    #   sign_of_wake_up, timestamp, uptime, is_working, firmware_version,
-    #   hardware_version
-    #
-    # Observed status_text values: "left_bed" (nobody on the topper) and
-    # "normal" (someone on it, readings tracking). heart_rate/breath_rate
-    # use 255 as a "no reading yet" sentinel and 0 when the bed is empty.
-
-    # Sentinel value the topper reports for HR/BR when it has no reading
-    # yet (e.g. the first second or two after someone sits down).
-    _SENSOR_SENTINEL = 255
+    # Not promised by the official spec; these entities exist only when the
+    # live state reports the sensor (see migration.CONDITIONAL_LIVE_ENTITIES).
+    # "left_bed" means empty; heart/breath rate 0 (empty) and 255 (no reading
+    # yet) are reported as None.
 
     def _sensor_block(self, device_id: str, sensor_name: str) -> dict[str, Any] | None:
-        """Return the raw sensor payload or None if not yet seen."""
         live = self.live_devices.get(device_id)
-        if not live:
+        if not isinstance(live, dict):
             return None
-        sensors = (live.get("status") or {}).get("sensors") or {}
-        block = sensors.get(sensor_name)
-        if not isinstance(block, dict):
-            return None
-        return block
+        status = live.get("status")
+        sensors = status.get("sensors") if isinstance(status, dict) else None
+        block = sensors.get(sensor_name) if isinstance(sensors, dict) else None
+        return block if isinstance(block, dict) else None
 
     def sensor_status_text(self, device_id: str, sensor_name: str) -> str | None:
         block = self._sensor_block(device_id, sensor_name)
-        if not block:
-            return None
-        text = block.get("status_text")
+        text = block.get("status_text") if block else None
         return text if isinstance(text, str) else None
 
     def sensor_is_on_bed(self, device_id: str, sensor_name: str) -> bool | None:
-        """Return occupancy for one topper sensor.
-
-        ``status_text == "left_bed"`` -> empty; any other value means a
-        person is on the bed. If we've never seen a frame yet, return
-        None so HA shows the sensor as unknown rather than guessing.
-        """
         text = self.sensor_status_text(device_id, sensor_name)
         if text is None:
             return None
         return text != "left_bed"
 
-    def sensor_heart_rate(self, device_id: str, sensor_name: str) -> int | None:
-        """Return the live HR for one sensor, mapping sentinels to None.
-
-        * ``0`` when the bed is empty -> None (the value would mislead
-          automations looking at raw BPM).
-        * ``255`` is the topper's "no reading yet" sentinel -> None.
-        * Any other value is returned as-is.
-        """
+    def _sensor_rate(self, device_id: str, sensor_name: str, key: str) -> int | None:
         block = self._sensor_block(device_id, sensor_name)
-        if not block:
+        value = block.get(key) if block else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
-        hr = block.get("heart_rate")
-        if not isinstance(hr, (int, float)):
+        value = int(value)
+        if value in (0, _SENSOR_SENTINEL):
             return None
-        hr = int(hr)
-        if hr == 0 or hr == self._SENSOR_SENTINEL:
-            return None
-        return hr
+        return value
+
+    def sensor_heart_rate(self, device_id: str, sensor_name: str) -> int | None:
+        return self._sensor_rate(device_id, sensor_name, "heart_rate")
 
     def sensor_breath_rate(self, device_id: str, sensor_name: str) -> int | None:
-        """Return the live breath rate for one sensor, with sentinel handling."""
-        block = self._sensor_block(device_id, sensor_name)
-        if not block:
-            return None
-        br = block.get("breath_rate")
-        if not isinstance(br, (int, float)):
-            return None
-        br = int(br)
-        if br == 0 or br == self._SENSOR_SENTINEL:
-            return None
-        return br
+        return self._sensor_rate(device_id, sensor_name, "breath_rate")
 
     def sensor_is_working(self, device_id: str, sensor_name: str) -> bool | None:
         block = self._sensor_block(device_id, sensor_name)
-        if not block:
+        value = block.get("is_working") if block else None
+        return value if isinstance(value, bool) else None
+
+    # ── Accessors: accounts, schedules, away ──────────────────────────
+
+    def zone_account(self, device_id: str, zone_id: str) -> str | None:
+        """``"primary"``/``"partner"`` for the configured key sleeping on a
+        zone, else ``None``."""
+        user = parsing.zone_user_ids(self.device(device_id)).get(zone_id)
+        if user is None:
             return None
-        val = block.get("is_working")
-        return bool(val) if val is not None else None
-
-    def is_user_away(self, device_id: str) -> bool | None:
-        """Check whether the user is currently marked away on the device.
-
-        The server signals away-mode by nulling out ``zones[*].user`` on
-        the device returned from ``GET /v1/devices``; when the user is
-        present each zone carries a populated ``user`` object. Verified
-        by toggling ``POST /v1/sleep-configurations/user-away`` and
-        re-fetching the device list.
-
-        This is **distinct from device power state** (``is_device_on``).
-        The mattress can be powered off while the user is still present
-        (e.g. outside the schedule window), so deriving away-mode from
-        the power state produces a desynced switch and makes
-        ``set_user_away(is_away=False)`` fail with
-        ``400 "User has no previous device to return to"`` when the user
-        was already present.
-        """
-        return self._derive_away(self.devices, device_id)
-
-    def is_partner_away(self, device_id: str) -> bool | None:
-        """Check whether the partner is currently marked away on the device.
-
-        Same signal as :meth:`is_user_away`, but read from the partner
-        account's own device list (``partner_devices``) since the server
-        scopes the ``zones[*].user`` presence flag to the requesting
-        account. Returns None when no partner is configured or the partner
-        device list hasn't loaded yet.
-        """
-        if not self.has_partner:
-            return None
-        return self._derive_away(self.partner_devices, device_id)
-
-    @staticmethod
-    def _derive_away(devices: list[dict], device_id: str) -> bool | None:
-        """Derive away-mode for a device from a given device list."""
-        for device in devices:
-            if device.get("id") != device_id:
-                continue
-            zones = device.get("zones") or []
-            if not zones:
-                return None
-            # User is present if any zone has a user object attached; away
-            # only if every zone's user is null. The app treats a partial
-            # state as "present" (safer default — avoids a 400 from the
-            # user-away endpoint).
-            for zone in zones:
-                if zone.get("user"):
-                    return False
-            return True
+        if self.user_id and user == self.user_id:
+            return ACCOUNT_PRIMARY
+        if self.has_partner and self.partner_user_id and user == self.partner_user_id:
+            return ACCOUNT_PARTNER
         return None
 
-    def zone_thermal_state(self, device_id: str, zone_id: str) -> str | None:
-        """Return the thermal state string for a zone (e.g. 'standby'), or None."""
-        zone = self.get_zone_measured(device_id, zone_id)
-        if zone is None:
+    def _data(self, name: str, partner: bool) -> Any:
+        if partner and not self.has_partner:
             return None
-        state = zone.get("thermal_state")
-        return state if isinstance(state, str) else None
+        return (self.data or {}).get(_key(name, partner))
 
-    def is_device_on(self, device_id: str) -> bool | None:
-        """Check if the device is on.
+    def schedule(self, partner: bool = False) -> dict | None:
+        """The account's own schedule (``schedules[user_id]``)."""
+        user_id = self.partner_user_id if partner else self.user_id
+        return parsing.schedule_for_user(self._data(KEY_SCHEDULES, partner), user_id)
 
-        Reads the per-zone `on` field from the live snapshot
-        (`GET /v1/devices/{serial}/live`). Returns True if any zone is
-        on, False if all zones report off, and None if no live snapshot
-        is available yet.
-        """
-        live = self.live_devices.get(device_id)
-        if not live:
+    def tonight_schedule(self, partner: bool = False) -> dict | None:
+        """Tonight as the bed runs it (``nights``), else the weekday entry."""
+        return parsing.tonight(self.schedule(partner))
+
+    def schedule_day_name(self, partner: bool = False) -> str | None:
+        """The ``week[]`` day a write for tonight targets."""
+        return parsing.schedule_day_name(self.schedule(partner))
+
+    def away_state(self, partner: bool = False) -> dict | None:
+        """``{is_away, returns_at, return_device_id}`` of that key's account."""
+        return parsing.away_state(self._data(KEY_SLEEP_CONFIGURATION, partner))
+
+    # ── Accessors: insights and intelligence ──────────────────────────
+
+    def latest_day(self, partner: bool = False) -> dict | None:
+        """The day period every day sensor reads (latest scored night)."""
+        return parsing.latest_day(self._data(KEY_INSIGHTS, partner))
+
+    def zone_latest_day(self, device_id: str, zone_id: str) -> dict | None:
+        """``latest_day`` of the configured account sleeping on a zone."""
+        account = self.zone_account(device_id, zone_id)
+        if account is None:
             return None
-        zones = live.get("zones", [])
-        if not zones:
+        return self.latest_day(partner=account == ACCOUNT_PARTNER)
+
+    def period_score(self, granularity: str, partner: bool = False) -> int | float | None:
+        """Score of the latest ``week``/``month`` period that has one."""
+        return parsing.period_score(self._data(KEY_INSIGHTS, partner), granularity)
+
+    def latest_period(self, granularity: str, partner: bool = False) -> dict | None:
+        """The latest scored ``week``/``month`` period (for its metrics)."""
+        return parsing.latest_period(self._data(KEY_INSIGHTS, partner), granularity)
+
+    def session_active(self, partner: bool = False) -> bool | None:
+        """Whether a sleep session is running now (``None`` before data)."""
+        body = self._data(KEY_INSIGHTS_SESSIONS, partner)
+        if not isinstance(body, dict):
             return None
-        saw_any = False
-        any_on = False
-        for zone in zones:
-            if "on" in zone:
-                saw_any = True
-                if zone.get("on"):
-                    any_on = True
-        return any_on if saw_any else None
+        return parsing.session_in_progress(parsing.sessions(body))
+
+    def intelligence(self, partner: bool = False) -> dict | None:
+        """The raw ``GET /v1/intelligence/changes`` answer (one page)."""
+        body = self._data(KEY_INTELLIGENCE, partner)
+        return body if isinstance(body, dict) else None

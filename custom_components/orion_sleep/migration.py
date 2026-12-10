@@ -116,7 +116,7 @@ def migrate_v1(data: Any, options: Any) -> tuple[dict, dict]:
 def migrate_v1_unique_id(unique_id: Any, data: Any) -> str | None:
     """The entry ``unique_id`` to keep after migration.
 
-    1.x used the raw API key as the ``unique_id`` when ``/v1/auth/me`` had no
+    1.x used the raw API key as the ``unique_id`` when its profile call had no
     email. A key must not stay an id, so such an id becomes ``None`` (the
     coordinator later sets the account's ``user_id``). Anything else is kept.
     """
