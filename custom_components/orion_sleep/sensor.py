@@ -1,4 +1,8 @@
-"""Sensor platform for Orion Sleep."""
+"""Sensor platform for Orion Sleep.
+
+Values come from the coordinator's accessors over Orion's official API
+(``parsing.py`` does the reading); the entity classes hold no parsing logic.
+"""
 
 from __future__ import annotations
 
@@ -24,9 +28,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from . import parsing
 from .const import CONF_ZONE_LEFT, DEFAULT_ZONE_LEFT
 from .coordinator import OrionDataUpdateCoordinator
-from .entity import OrionBaseEntity
+from .entity import OrionBaseEntity, entity_wanted
 from .faults import problem_state, with_fault_names
 from .hub_health import (
     HubHealth,
@@ -36,124 +41,23 @@ from .hub_health import (
     update_step_attributes,
 )
 
-
-# Topper sensors exposed on every WS payload. Mapping to zone_a/zone_b
-# isn't verified yet, so entities are named per sensor.
+# Topper sensors in the live state's ``status.sensors``. Their mapping to
+# zone_a/zone_b isn't verified, so entities are named per sensor.
 _TOPPER_SENSORS: tuple[str, ...] = ("sensor1", "sensor2")
 
 _LOGGER = logging.getLogger(__name__)
 
 
-# ── Helpers ────────────────────────────────────────────────────────────────
+def _non_empty(attrs: dict[str, Any]) -> dict[str, Any] | None:
+    return attrs or None
 
 
-def _get_sleep_summary(session: dict | None) -> dict:
-    """Get sleep_summary from a session."""
-    if not session:
-        return {}
-    return session.get("sleep_summary", {})
-
-
-def _get_heart_rate(session: dict | None) -> dict:
-    """Get heart_rate from a session."""
-    if not session:
-        return {}
-    return session.get("heart_rate", {})
-
-
-def _get_breath_rate(session: dict | None) -> dict:
-    """Get breath_rate from a session."""
-    if not session:
-        return {}
-    return session.get("breath_rate", {})
-
-
-def _get_movement(session: dict | None) -> dict:
-    """Get movement from a session."""
-    if not session:
-        return {}
-    return session.get("movement", {})
-
-
-def _minutes_to_hm(minutes: float | int | None) -> str | None:
-    """Convert minutes to 'Xh Ym' string like the app shows."""
-    if minutes is None:
-        return None
-    total = int(round(minutes))
-    h, m = divmod(total, 60)
-    if h > 0:
-        return f"{h}h {m}m"
-    return f"{m}m"
-
-
-def _seconds_to_ms(seconds: float | int | None) -> str | None:
-    """Convert seconds to 'Xm Ys' string like the app shows."""
-    if seconds is None:
-        return None
-    total = int(round(seconds))
-    m, s = divmod(total, 60)
-    if m > 0:
-        return f"{m}m {s}s"
-    return f"{s}s"
-
-
-def _score_quality(score: float | int | None) -> str | None:
-    """Return a quality label for a sleep score, matching the app's rating."""
-    if score is None:
-        return None
-    if score >= 90:
-        return "Excellent"
-    if score >= 80:
-        return "Good"
-    if score >= 60:
-        return "Fair"
-    return "Poor"
-
-
-# The 8 metric keys always present under an InsightsV3Period's `metrics`.
-_V3_METRIC_KEYS: tuple[str, ...] = (
-    "sleep_duration",
-    "body_movements",
-    "breathing_disturbances",
-    "consistency",
-    "sleep_debt",
-    "hrv",
-    "heart_rate",
-    "breath_rate",
-)
-
-
-def _v3_metric_summary(period: dict | None, comparison_key: str) -> dict[str, Any]:
-    """Flatten a v3 insights period's 8 metrics into dashboard-friendly attrs.
-
-    Each metric's full envelope carries chart-only fields (series, axis,
-    sessions, ...) that aren't useful as HA attributes, so this keeps just
-    value/unit/insight plus the single comparison relevant to the period's
-    own granularity (e.g. ``vs_prior_week`` for a week period) rather than
-    all three comparison windows.
-    """
-    metrics = (period or {}).get("metrics", {})
-    summary: dict[str, Any] = {}
-    for key in _V3_METRIC_KEYS:
-        metric = metrics.get(key)
-        if not isinstance(metric, dict):
-            continue
-        comparison = (metric.get("comparisons") or {}).get(comparison_key)
-        summary[key] = {
-            "value": metric.get("value"),
-            "unit": metric.get("unit"),
-            "insight": metric.get("insight"),
-            "comparison": comparison,
-        }
-    return summary
-
-
-# ── Sensor descriptions ───────────────────────────────────────────────────
+# ── Insight sensors (GET /v1/insights, latest scored day) ─────────────────
 
 
 @dataclass(frozen=True, kw_only=True)
 class OrionSensorEntityDescription(SensorEntityDescription):
-    """Describe an Orion Sleep sensor."""
+    """Describe an Orion Sleep sensor read from one insights day period."""
 
     value_fn: Callable[[dict | None], Any]
     extra_attrs_fn: Callable[[dict | None], dict[str, Any]] | None = None
@@ -164,46 +68,48 @@ class OrionSensorEntityDescription(SensorEntityDescription):
 # HA's DURATION device class overrides entity names on device pages with a
 # generic "Duration" label, making all sleep duration sensors indistinguishable.
 # Instead we format the values ourselves as human-friendly strings (7h 53m).
+# The stage minutes (deep/REM/light/awake) are named in the official docs'
+# prose only; parsing.sleep_stage_minutes reads them defensively.
 
 INSIGHT_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...] = (
     OrionSensorEntityDescription(
         key="total_sleep_time",
         translation_key="total_sleep_time",
         icon="mdi:sleep",
-        value_fn=lambda session: _minutes_to_hm(
-            _get_sleep_summary(session).get("time_asleep")
+        value_fn=lambda day: parsing.minutes_to_hm(
+            parsing.sleep_stage_minutes(day, "total")
         ),
     ),
     OrionSensorEntityDescription(
         key="deep_sleep_time",
         translation_key="deep_sleep_time",
         icon="mdi:power-sleep",
-        value_fn=lambda session: _minutes_to_hm(
-            _get_sleep_summary(session).get("deep_sleep")
+        value_fn=lambda day: parsing.minutes_to_hm(
+            parsing.sleep_stage_minutes(day, "deep")
         ),
     ),
     OrionSensorEntityDescription(
         key="rem_sleep_time",
         translation_key="rem_sleep_time",
         icon="mdi:eye-refresh-outline",
-        value_fn=lambda session: _minutes_to_hm(
-            _get_sleep_summary(session).get("rem_sleep")
+        value_fn=lambda day: parsing.minutes_to_hm(
+            parsing.sleep_stage_minutes(day, "rem")
         ),
     ),
     OrionSensorEntityDescription(
         key="light_sleep_time",
         translation_key="light_sleep_time",
         icon="mdi:weather-night",
-        value_fn=lambda session: _minutes_to_hm(
-            _get_sleep_summary(session).get("light_sleep")
+        value_fn=lambda day: parsing.minutes_to_hm(
+            parsing.sleep_stage_minutes(day, "light")
         ),
     ),
     OrionSensorEntityDescription(
         key="awake_time",
         translation_key="awake_time",
         icon="mdi:eye-outline",
-        value_fn=lambda session: _minutes_to_hm(
-            _get_sleep_summary(session).get("awake_time")
+        value_fn=lambda day: parsing.minutes_to_hm(
+            parsing.sleep_stage_minutes(day, "awake")
         ),
     ),
     OrionSensorEntityDescription(
@@ -212,17 +118,8 @@ INSIGHT_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...] = (
         native_unit_of_measurement="bpm",
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:heart-pulse",
-        value_fn=lambda session: _get_heart_rate(session).get("average"),
-        extra_attrs_fn=lambda session: {
-            "min": _get_heart_rate(session).get("min"),
-            "max": _get_heart_rate(session).get("max"),
-            "range": (
-                f"{_get_heart_rate(session).get('min')} - {_get_heart_rate(session).get('max')}"
-                if _get_heart_rate(session).get("min") is not None
-                and _get_heart_rate(session).get("max") is not None
-                else None
-            ),
-        },
+        value_fn=lambda day: parsing.metric_value(day, "heart_rate"),
+        extra_attrs_fn=lambda day: parsing.metric_range_attributes(day, "heart_rate"),
     ),
     OrionSensorEntityDescription(
         key="breath_rate",
@@ -230,39 +127,22 @@ INSIGHT_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...] = (
         native_unit_of_measurement="breaths/min",
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:lungs",
-        value_fn=lambda session: _get_breath_rate(session).get("average"),
-        extra_attrs_fn=lambda session: {
-            "min": _get_breath_rate(session).get("min"),
-            "max": _get_breath_rate(session).get("max"),
-            "range": (
-                f"{_get_breath_rate(session).get('min')} - {_get_breath_rate(session).get('max')}"
-                if _get_breath_rate(session).get("min") is not None
-                and _get_breath_rate(session).get("max") is not None
-                else None
-            ),
-        },
-    ),
-    OrionSensorEntityDescription(
-        key="body_movement_rate",
-        translation_key="body_movement_rate",
-        native_unit_of_measurement="/hr",
-        state_class=SensorStateClass.MEASUREMENT,
-        icon="mdi:run",
-        value_fn=lambda session: _get_movement(session).get("movement_rate"),
+        value_fn=lambda day: parsing.metric_value(day, "breath_rate"),
+        extra_attrs_fn=lambda day: parsing.metric_range_attributes(day, "breath_rate"),
     ),
     OrionSensorEntityDescription(
         key="restless_time",
         translation_key="restless_time",
         icon="mdi:motion-sensor",
-        # Format as human-friendly string like the app (3m 36s)
-        value_fn=lambda session: _seconds_to_ms(
-            _get_movement(session).get("total_seconds")
+        # metrics.body_movements: seconds spent moving (1.x movement.total_seconds).
+        value_fn=lambda day: parsing.seconds_to_ms(
+            parsing.metric_value(day, "body_movements")
         ),
     ),
 )
 
-# Numeric sleep-stage companions for Influx/Grafana — same session source as
-# the string duration sensors above, but raw minutes (no _minutes_to_hm).
+# Numeric sleep-stage companions for Influx/Grafana — same source as the
+# string duration sensors above, but raw minutes.
 # Do NOT set device_class=DURATION (same naming issue as string sensors).
 SLEEP_STAGE_MINUTES_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...] = (
     OrionSensorEntityDescription(
@@ -271,7 +151,7 @@ SLEEP_STAGE_MINUTES_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...
         native_unit_of_measurement=UnitOfTime.MINUTES,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:sleep",
-        value_fn=lambda session: _get_sleep_summary(session).get("time_asleep"),
+        value_fn=lambda day: parsing.sleep_stage_minutes(day, "total"),
     ),
     OrionSensorEntityDescription(
         key="deep_sleep_minutes",
@@ -279,7 +159,7 @@ SLEEP_STAGE_MINUTES_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...
         native_unit_of_measurement=UnitOfTime.MINUTES,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:power-sleep",
-        value_fn=lambda session: _get_sleep_summary(session).get("deep_sleep"),
+        value_fn=lambda day: parsing.sleep_stage_minutes(day, "deep"),
     ),
     OrionSensorEntityDescription(
         key="rem_sleep_minutes",
@@ -287,7 +167,7 @@ SLEEP_STAGE_MINUTES_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...
         native_unit_of_measurement=UnitOfTime.MINUTES,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:eye-refresh-outline",
-        value_fn=lambda session: _get_sleep_summary(session).get("rem_sleep"),
+        value_fn=lambda day: parsing.sleep_stage_minutes(day, "rem"),
     ),
     OrionSensorEntityDescription(
         key="light_sleep_minutes",
@@ -295,7 +175,7 @@ SLEEP_STAGE_MINUTES_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...
         native_unit_of_measurement=UnitOfTime.MINUTES,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:weather-night",
-        value_fn=lambda session: _get_sleep_summary(session).get("light_sleep"),
+        value_fn=lambda day: parsing.sleep_stage_minutes(day, "light"),
     ),
     OrionSensorEntityDescription(
         key="awake_time_minutes",
@@ -303,30 +183,71 @@ SLEEP_STAGE_MINUTES_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...
         native_unit_of_measurement=UnitOfTime.MINUTES,
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:eye-outline",
-        value_fn=lambda session: _get_sleep_summary(session).get("awake_time"),
+        value_fn=lambda day: parsing.sleep_stage_minutes(day, "awake"),
     ),
 )
 
-# Schedule sensors — derived from today_sleep_schedule, not sessions
+# Trend metrics of the same day period (1.x read these from /v3/insights).
+TREND_METRIC_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...] = (
+    OrionSensorEntityDescription(
+        key="breathing_disturbances",
+        translation_key="breathing_disturbances",
+        native_unit_of_measurement=UnitOfTime.SECONDS,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:sleep-off",
+        value_fn=lambda day: parsing.metric_value(day, "breathing_disturbances"),
+        # The 1.x ``ahi`` attribute is gone: official sessions carry no
+        # apnea block.
+        extra_attrs_fn=lambda day: parsing.metric_attributes(
+            day,
+            "breathing_disturbances",
+            keys=("state",),
+            detail_keys=("low_seconds", "high_seconds"),
+        ),
+    ),
+    OrionSensorEntityDescription(
+        key="consistency",
+        translation_key="consistency",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:calendar-check",
+        value_fn=lambda day: parsing.metric_value(day, "consistency"),
+        extra_attrs_fn=lambda day: parsing.metric_attributes(day, "consistency"),
+    ),
+    OrionSensorEntityDescription(
+        key="sleep_debt",
+        translation_key="sleep_debt",
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:scale-balance",
+        value_fn=lambda day: parsing.metric_value(day, "sleep_debt"),
+        extra_attrs_fn=lambda day: parsing.metric_attributes(
+            day, "sleep_debt", keys=("need", "status")
+        ),
+    ),
+)
+
+
+# ── Schedule sensors (GET /v1/schedules, tonight's plan) ─────────────────
 
 SCHEDULE_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...] = (
     OrionSensorEntityDescription(
         key="bedtime",
         translation_key="bedtime",
         icon="mdi:bed-clock",
-        value_fn=lambda schedule: schedule.get("bedtime") if schedule else None,
+        value_fn=lambda night: parsing.phase_time(night, "bedtime"),
     ),
     OrionSensorEntityDescription(
         key="wakeup_time",
         translation_key="wakeup_time",
         icon="mdi:alarm",
-        value_fn=lambda schedule: schedule.get("wakeup") if schedule else None,
+        value_fn=lambda night: parsing.phase_time(night, "alarm"),
     ),
     OrionSensorEntityDescription(
         key="schedule_duration",
         translation_key="schedule_duration",
         icon="mdi:timer-sand",
-        value_fn=lambda schedule: _calc_schedule_duration(schedule),
+        value_fn=parsing.night_duration_text,
     ),
     OrionSensorEntityDescription(
         key="bedtime_temp",
@@ -334,8 +255,8 @@ SCHEDULE_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...] = (
         native_unit_of_measurement="°C",
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:thermometer-lines",
-        value_fn=lambda schedule: schedule.get("bedtime_temp") if schedule else None,
-        extra_attrs_fn=lambda schedule: _schedule_temp_attrs(schedule),
+        value_fn=lambda night: parsing.phase_temp(night, "bedtime"),
+        extra_attrs_fn=parsing.bedtime_temp_attributes,
     ),
     OrionSensorEntityDescription(
         key="wakeup_temp",
@@ -343,49 +264,41 @@ SCHEDULE_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...] = (
         native_unit_of_measurement="°C",
         state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:thermometer-alert",
-        value_fn=lambda schedule: schedule.get("wakeup_temp") if schedule else None,
+        value_fn=lambda night: parsing.phase_temp(night, "alarm"),
     ),
 )
 
 
-def _calc_schedule_duration(schedule: dict | None) -> str | None:
-    """Calculate the duration between bedtime and wakeup as 'Xh Ym'."""
-    if not schedule:
-        return None
-    bedtime = schedule.get("bedtime")
-    wakeup = schedule.get("wakeup")
-    if not bedtime or not wakeup:
-        return None
-    try:
-        bh, bm = map(int, bedtime.split(":"))
-        wh, wm = map(int, wakeup.split(":"))
-        bed_mins = bh * 60 + bm
-        wake_mins = wh * 60 + wm
-        if wake_mins <= bed_mins:
-            # Wakeup is next day
-            wake_mins += 24 * 60
-        total = wake_mins - bed_mins
-        h, m = divmod(total, 60)
-        return f"{h}h {m}m"
-    except (ValueError, AttributeError):
-        return None
-
-
-def _schedule_temp_attrs(schedule: dict | None) -> dict[str, Any]:
-    """Extra attributes for the bedtime temp sensor showing the full temp curve."""
-    if not schedule:
-        return {}
-    attrs: dict[str, Any] = {}
-    for key in ("phase_1_temp", "phase_2_temp", "wakeup_temp"):
-        val = schedule.get(key)
-        if val is not None:
-            attrs[key] = val
-    if schedule.get("is_smart_temperature_active") is not None:
-        attrs["smart_temperature"] = schedule["is_smart_temperature_active"]
-    return attrs
-
-
 # ── Setup ─────────────────────────────────────────────────────────────────
+
+
+def _account_sensors(
+    coordinator: OrionDataUpdateCoordinator, device_id: str, is_partner: bool
+) -> list[SensorEntity]:
+    """The per-account sensors (primary, or the partner's twins)."""
+    entities: list[SensorEntity] = []
+    for description in (
+        *INSIGHT_SENSOR_DESCRIPTIONS,
+        *SLEEP_STAGE_MINUTES_SENSOR_DESCRIPTIONS,
+        *TREND_METRIC_SENSOR_DESCRIPTIONS,
+    ):
+        entities.append(
+            OrionSensorEntity(coordinator, device_id, description, is_partner=is_partner)
+        )
+    for description in SCHEDULE_SENSOR_DESCRIPTIONS:
+        entities.append(
+            OrionScheduleSensorEntity(
+                coordinator, device_id, description, is_partner=is_partner
+            )
+        )
+    entities.append(
+        OrionTemperatureRecommendationSensor(coordinator, device_id, is_partner=is_partner)
+    )
+    for granularity in ("week", "month"):
+        entities.append(
+            OrionTrendScoreSensor(coordinator, device_id, granularity, is_partner=is_partner)
+        )
+    return entities
 
 
 async def async_setup_entry(
@@ -406,108 +319,55 @@ async def async_setup_entry(
         device_id = device.get("id")
         if not device_id:
             continue
-        for description in INSIGHT_SENSOR_DESCRIPTIONS:
-            entities.append(OrionSensorEntity(coordinator, device_id, description))
-        for description in SLEEP_STAGE_MINUTES_SENSOR_DESCRIPTIONS:
-            entities.append(OrionSensorEntity(coordinator, device_id, description))
-        for description in SCHEDULE_SENSOR_DESCRIPTIONS:
-            entities.append(
-                OrionScheduleSensorEntity(coordinator, device_id, description)
-            )
-        entities.append(OrionCurrentTempOffsetSensor(coordinator, device_id))
-        entities.append(OrionBreathingDisturbancesSensor(coordinator, device_id))
-        entities.append(OrionConsistencySensor(coordinator, device_id))
-        entities.append(OrionSleepDebtSensor(coordinator, device_id))
-        entities.append(OrionTemperatureRecommendationSensor(coordinator, device_id))
-        for granularity in ("week", "month"):
-            entities.append(
-                OrionTrendScoreSensor(coordinator, device_id, granularity)
-            )
-        # Partner (second-side) parity — the same account-level insight,
-        # schedule, and current-temp read-outs driven by the partner account.
-        # Only created when a partner account is linked.
+        device_entities: list[SensorEntity] = []
+        device_entities.extend(_account_sensors(coordinator, device_id, False))
+        # Partner (second-side) parity, only with a partner key.
         if coordinator.has_partner:
-            for description in INSIGHT_SENSOR_DESCRIPTIONS:
-                entities.append(
-                    OrionSensorEntity(
-                        coordinator, device_id, description, is_partner=True
-                    )
-                )
-            for description in SLEEP_STAGE_MINUTES_SENSOR_DESCRIPTIONS:
-                entities.append(
-                    OrionSensorEntity(
-                        coordinator, device_id, description, is_partner=True
-                    )
-                )
-            for description in SCHEDULE_SENSOR_DESCRIPTIONS:
-                entities.append(
-                    OrionScheduleSensorEntity(
-                        coordinator, device_id, description, is_partner=True
-                    )
-                )
-            entities.append(
-                OrionCurrentTempOffsetSensor(
-                    coordinator, device_id, is_partner=True
-                )
-            )
-            entities.append(
-                OrionBreathingDisturbancesSensor(
-                    coordinator, device_id, is_partner=True
-                )
-            )
-            entities.append(
-                OrionConsistencySensor(coordinator, device_id, is_partner=True)
-            )
-            entities.append(
-                OrionSleepDebtSensor(coordinator, device_id, is_partner=True)
-            )
-            entities.append(
-                OrionTemperatureRecommendationSensor(
-                    coordinator, device_id, is_partner=True
-                )
-            )
-            for granularity in ("week", "month"):
-                entities.append(
-                    OrionTrendScoreSensor(
-                        coordinator, device_id, granularity, is_partner=True
-                    )
-                )
-        entities.append(OrionWebSocketStateSensor(coordinator, device_id))
+            device_entities.extend(_account_sensors(coordinator, device_id, True))
+
         for sensor_name in _TOPPER_SENSORS:
-            entities.append(
+            device_entities.append(
                 OrionLiveHeartRateSensor(coordinator, device_id, sensor_name)
             )
-            entities.append(
+            device_entities.append(
                 OrionLiveBreathRateSensor(coordinator, device_id, sensor_name)
             )
-            entities.append(
+            device_entities.append(
                 OrionSensorStatusTextSensor(coordinator, device_id, sensor_name)
             )
         for zone_id, side in zone_sides:
-            entities.append(
+            device_entities.append(
                 OrionMeasuredZoneTempSensor(coordinator, device_id, zone_id, side)
             )
-            entities.append(
+            device_entities.append(
                 OrionZoneThermalStateSensor(coordinator, device_id, zone_id, side)
             )
-            entities.append(
+            device_entities.append(
                 OrionZoneSleepScoreSensor(coordinator, device_id, zone_id, side)
             )
-            entities.append(
+            device_entities.append(
                 OrionZoneHrvSensor(coordinator, device_id, zone_id, side)
             )
 
         # Hub health: once per device (it belongs to the hub, not a user),
         # so never duplicated for a partner account.
         for description in HUB_HEALTH_SENSORS:
-            entities.append(
+            device_entities.append(
                 OrionHubHealthSensor(coordinator, device_id, description)
             )
-        entities.append(OrionLastRestartSensor(coordinator, device_id))
+        device_entities.append(OrionLastRestartSensor(coordinator, device_id))
         for sensor_name in _TOPPER_SENSORS:
-            entities.append(
+            device_entities.append(
                 OrionPadSensorFirmwareSensor(coordinator, device_id, sensor_name)
             )
+
+        # Entities on undocumented live ``status`` paths exist only when the
+        # setup-time live answer carries them (REQ-025).
+        entities.extend(
+            entity
+            for entity in device_entities
+            if entity_wanted(coordinator, device_id, "sensor", entity.unique_id)
+        )
 
     async_add_entities(entities)
 
@@ -516,10 +376,9 @@ async def async_setup_entry(
 
 
 class OrionSensorEntity(OrionBaseEntity, SensorEntity):
-    """Sensor entity for Orion Sleep insights.
+    """Sensor read from the latest scored insights day.
 
-    Reflects the primary account's latest session, or the linked partner's
-    latest session when ``is_partner`` is set.
+    The primary key's insights, or the partner key's when ``is_partner``.
     """
 
     entity_description: OrionSensorEntityDescription
@@ -540,36 +399,24 @@ class OrionSensorEntity(OrionBaseEntity, SensorEntity):
         else:
             self._attr_unique_id = f"{device_id}_{description.key}"
 
-    def _session(self) -> dict | None:
-        if self._is_partner:
-            return self.coordinator.get_partner_latest_session()
-        return self.coordinator.get_latest_session()
+    def _day(self) -> dict | None:
+        return self.coordinator.latest_day(partner=self._is_partner)
 
     @property
     def native_value(self) -> Any:
-        """Return the sensor value."""
-        if not self.coordinator.data:
-            return None
-        return self.entity_description.value_fn(self._session())
+        return self.entity_description.value_fn(self._day())
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Return extra state attributes."""
-        if not self.coordinator.data:
-            return None
-
         if self.entity_description.extra_attrs_fn is None:
             return None
-        attrs = self.entity_description.extra_attrs_fn(self._session())
-        # Filter out None values
-        return {k: v for k, v in attrs.items() if v is not None} or None
+        return _non_empty(self.entity_description.extra_attrs_fn(self._day()))
 
 
 class OrionScheduleSensorEntity(OrionBaseEntity, SensorEntity):
-    """Sensor entity for Orion Sleep schedule data.
+    """Sensor read from tonight's schedule (``nights[]``, else ``week[]``).
 
-    Reflects the primary account's schedule, or the linked partner's own
-    schedule when ``is_partner`` is set (keyed by the partner user id).
+    The primary key's schedule, or the partner key's when ``is_partner``.
     """
 
     entity_description: OrionSensorEntityDescription
@@ -590,276 +437,27 @@ class OrionScheduleSensorEntity(OrionBaseEntity, SensorEntity):
         else:
             self._attr_unique_id = f"{device_id}_{description.key}"
 
-    def _schedule(self) -> dict | None:
-        if self._is_partner:
-            return self.coordinator.get_partner_today_schedule()
-        return self.coordinator.get_today_schedule()
+    def _night(self) -> dict | None:
+        return self.coordinator.tonight_schedule(partner=self._is_partner)
 
     @property
     def native_value(self) -> Any:
-        """Return the sensor value from today's schedule."""
-        return self.entity_description.value_fn(self._schedule())
+        return self.entity_description.value_fn(self._night())
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Return extra state attributes."""
         if self.entity_description.extra_attrs_fn is None:
             return None
-        attrs = self.entity_description.extra_attrs_fn(self._schedule())
-        return {k: v for k, v in attrs.items() if v is not None} or None
-
-
-class OrionCurrentTempOffsetSensor(OrionBaseEntity, SensorEntity):
-    """Sensor showing the current measured bed temperature as an app-style offset.
-
-    The Orion app displays bed temperature as a relative offset,
-    e.g. -3, 0, +5. This sensor shows the actual measured temperature
-    offset from the latest sleep session — the value labeled "Now" in
-    the app's temperature curve.
-
-    Uses the device's temperature_scale.relative lookup table for
-    accurate non-linear conversion.
-    """
-
-    _attr_icon = "mdi:thermometer"
-    _attr_state_class = SensorStateClass.MEASUREMENT
-
-    def __init__(
-        self,
-        coordinator: OrionDataUpdateCoordinator,
-        device_id: str,
-        is_partner: bool = False,
-    ) -> None:
-        super().__init__(coordinator, device_id)
-        self._is_partner = is_partner
-        if is_partner:
-            self._attr_translation_key = "partner_current_temp_offset"
-            self._attr_unique_id = f"{device_id}_partner_current_temp_offset"
-        else:
-            self._attr_translation_key = "current_temp_offset"
-            self._attr_unique_id = f"{device_id}_current_temp_offset"
-
-    @property
-    def native_value(self) -> float | None:
-        """Return the current measured temperature offset."""
-        session = (
-            self.coordinator.get_partner_latest_session()
-            if self._is_partner
-            else self.coordinator.get_latest_session()
-        )
-        if not session:
-            return None
-        temp_data = session.get("temperature", {})
-        values = temp_data.get("values", [])
-        if values:
-            return self._celsius_to_offset(values[-1])
-        return None
-
-
-class OrionBreathingDisturbancesSensor(OrionBaseEntity, SensorEntity):
-    """Breathing disturbances from the latest day's /v3/insights metrics.
-
-    Surfaces the pre-aggregated ``breathing_disturbances.value`` (total
-    disturbance time in seconds), along with the app's human-readable
-    ``insight`` string and ``details.low_seconds`` / ``high_seconds``
-    comparison range as extra attributes.
-
-    Also cross-checks the matching session's ``apnea.ahi`` (Apnea-Hypopnea
-    Index, events/hour) from ``/v2/insights`` — a more clinically meaningful
-    figure than the aggregated seconds total — and surfaces it as an
-    ``ahi`` attribute when present.
-    """
-
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
-    _attr_icon = "mdi:sleep-off"
-
-    def __init__(
-        self,
-        coordinator: OrionDataUpdateCoordinator,
-        device_id: str,
-        is_partner: bool = False,
-    ) -> None:
-        super().__init__(coordinator, device_id)
-        self._is_partner = is_partner
-        if is_partner:
-            self._attr_unique_id = f"{device_id}_partner_breathing_disturbances"
-            self._attr_translation_key = "partner_breathing_disturbances"
-        else:
-            self._attr_unique_id = f"{device_id}_breathing_disturbances"
-            self._attr_translation_key = "breathing_disturbances"
-
-    def _metric(self) -> dict | None:
-        if self._is_partner:
-            return self.coordinator.get_partner_breathing_disturbances()
-        return self.coordinator.get_breathing_disturbances()
-
-    def _session(self) -> dict | None:
-        if self._is_partner:
-            return self.coordinator.get_partner_latest_session()
-        return self.coordinator.get_latest_session()
-
-    @property
-    def native_value(self) -> float | None:
-        metric = self._metric()
-        if not metric:
-            return None
-        return metric.get("value")
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any] | None:
-        metric = self._metric()
-        if not metric:
-            return None
-        details = metric.get("details") or {}
-        apnea = (self._session() or {}).get("apnea") or {}
-        attrs: dict[str, Any] = {
-            "insight": metric.get("insight"),
-            "state": metric.get("state"),
-            "low_seconds": details.get("low_seconds"),
-            "high_seconds": details.get("high_seconds"),
-            "ahi": apnea.get("ahi"),
-        }
-        return {k: v for k, v in attrs.items() if v is not None} or None
-
-
-class OrionConsistencySensor(OrionBaseEntity, SensorEntity):
-    """Sleep consistency score from the ``/v3/insights`` trends endpoint.
-
-    Reads ``metrics.consistency`` from the day granularity's latest period
-    (0-100, percent) — how consistent bed times have been recently. Reflects
-    the partner account's own value when ``is_partner`` is set.
-    """
-
-    _attr_native_unit_of_measurement = PERCENTAGE
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_icon = "mdi:calendar-check"
-
-    def __init__(
-        self,
-        coordinator: OrionDataUpdateCoordinator,
-        device_id: str,
-        is_partner: bool = False,
-    ) -> None:
-        super().__init__(coordinator, device_id)
-        self._is_partner = is_partner
-        if is_partner:
-            self._attr_translation_key = "partner_consistency"
-            self._attr_unique_id = f"{device_id}_partner_consistency"
-        else:
-            self._attr_translation_key = "consistency"
-            self._attr_unique_id = f"{device_id}_consistency"
-
-    def _metric(self) -> dict | None:
-        if self._is_partner:
-            return self.coordinator.get_partner_consistency_metric()
-        return self.coordinator.get_consistency_metric()
-
-    @property
-    def native_value(self) -> float | None:
-        """Return the consistency score."""
-        metric = self._metric()
-        if not metric:
-            return None
-        return metric.get("value")
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Return the insight string and trend comparisons."""
-        metric = self._metric()
-        if not metric:
-            return None
-        attrs: dict[str, Any] = {}
-        insight = metric.get("insight")
-        if insight is not None:
-            attrs["insight"] = insight
-        comparisons = metric.get("comparisons") or {}
-        for key in ("vs_prior_day", "vs_prior_week", "vs_prior_month"):
-            value = comparisons.get(key)
-            if value is not None:
-                attrs[key] = value
-        return attrs or None
-
-
-class OrionSleepDebtSensor(OrionBaseEntity, SensorEntity):
-    """Sleep debt from the ``/v3/insights`` trends endpoint.
-
-    Reads ``metrics.sleep_debt`` from the day granularity's latest period —
-    accumulated sleep shortfall in minutes against the app's computed sleep
-    need baseline. The baseline (``need``, minutes), the app's qualitative
-    ``status`` ("balanced"/"low"), its human-readable ``insight`` string,
-    and the trend comparisons are surfaced as extra attributes. Reflects
-    the partner account's own value when ``is_partner`` is set.
-    """
-
-    _attr_native_unit_of_measurement = UnitOfTime.MINUTES
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_icon = "mdi:scale-balance"
-
-    def __init__(
-        self,
-        coordinator: OrionDataUpdateCoordinator,
-        device_id: str,
-        is_partner: bool = False,
-    ) -> None:
-        super().__init__(coordinator, device_id)
-        self._is_partner = is_partner
-        if is_partner:
-            self._attr_translation_key = "partner_sleep_debt"
-            self._attr_unique_id = f"{device_id}_partner_sleep_debt"
-        else:
-            self._attr_translation_key = "sleep_debt"
-            self._attr_unique_id = f"{device_id}_sleep_debt"
-
-    def _metric(self) -> dict | None:
-        if self._is_partner:
-            return self.coordinator.get_partner_sleep_debt_metric()
-        return self.coordinator.get_sleep_debt_metric()
-
-    @property
-    def native_value(self) -> float | None:
-        """Return the accumulated sleep debt in minutes."""
-        metric = self._metric()
-        if not metric:
-            return None
-        return metric.get("value")
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Return need/status/insight and trend comparisons."""
-        metric = self._metric()
-        if not metric:
-            return None
-        attrs: dict[str, Any] = {
-            "need": metric.get("need"),
-            "status": metric.get("status"),
-            "insight": metric.get("insight"),
-        }
-        comparisons = metric.get("comparisons") or {}
-        for key in ("vs_prior_day", "vs_prior_week", "vs_prior_month"):
-            value = comparisons.get(key)
-            if value is not None:
-                attrs[key] = value
-        return {k: v for k, v in attrs.items() if v is not None} or None
+        return _non_empty(self.entity_description.extra_attrs_fn(self._night()))
 
 
 class OrionTemperatureRecommendationSensor(OrionBaseEntity, SensorEntity):
-    """Orion Intelligence temperature recommendations, from ``/v1/sleep-schedules``.
+    """Pending Orion Intelligence suggestions (``GET /v1/intelligence/changes``).
 
-    Reads ``response.recommendations.{user_id}`` — a list added to the
-    live sleep-schedules response alongside the 2026-07 "Orion Intelligence"
-    rollout (advanced temperature recommendations, previously A/B tested).
-    See ``coordinator.get_recommendations`` / ``get_partner_recommendations``.
-
-    **Item schema not yet observed.** On the account this was probed with
-    (Orion Intelligence subscription active, ~2.5 months of sleep history),
-    the array was consistently empty for every user on the device, so no
-    non-empty sample has been captured — the feature may only populate
-    entries intermittently, or this account/cohort hasn't been served one
-    yet. State reflects the number of currently pending recommendations
-    (0 is a normal, expected value, not an error) and the raw item list is
-    exposed as an attribute so this entity is immediately useful — without
-    guessing at field names — once Orion populates a real recommendation.
+    State is the number of changes with status ``suggested`` (``0`` is the
+    normal steady state); the ``changes`` attribute lists at most 20 changes
+    of the latest page. ``None`` before the first answer. The ``unique_id``
+    is unchanged from 1.x, where it counted schedule recommendations.
     """
 
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -880,26 +478,17 @@ class OrionTemperatureRecommendationSensor(OrionBaseEntity, SensorEntity):
             self._attr_translation_key = "temperature_recommendations"
             self._attr_unique_id = f"{device_id}_temperature_recommendations"
 
-    def _recommendations(self) -> list | None:
-        if self._is_partner:
-            return self.coordinator.get_partner_recommendations()
-        return self.coordinator.get_recommendations()
+    def _body(self) -> dict | None:
+        return self.coordinator.intelligence(partner=self._is_partner)
 
     @property
     def native_value(self) -> int | None:
-        """Return the count of pending recommendations, or None if unsupported."""
-        recommendations = self._recommendations()
-        if recommendations is None:
-            return None
-        return len(recommendations)
+        return parsing.pending_change_count(self._body())
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Return the raw recommendation list, unmodified, when non-empty."""
-        recommendations = self._recommendations()
-        if not recommendations:
-            return None
-        return {"recommendations": recommendations}
+        changes = parsing.change_attributes(self._body(), limit=20)
+        return {"changes": changes} if changes else None
 
 
 # Distinct icon per granularity so the two trend sensors are visually
@@ -909,8 +498,7 @@ _TREND_ICONS: dict[str, str] = {
     "month": "mdi:calendar-month",
 }
 
-# "week" -> "weekly", "month" -> "monthly", used for both the translation
-# key and the InsightsV3Metric.comparisons key relevant to that period.
+# "week" -> "weekly", "month" -> "monthly" (translation keys).
 _TREND_LABELS: dict[str, str] = {
     "week": "weekly",
     "month": "monthly",
@@ -918,15 +506,10 @@ _TREND_LABELS: dict[str, str] = {
 
 
 class OrionTrendScoreSensor(OrionBaseEntity, SensorEntity):
-    """Week/month overview score from GET /v3/insights (calendar/trends view).
+    """Score of the latest scored week or month (``GET /v1/insights``).
 
-    Each granularity (week or month) returns the same 8-metric envelope
-    (sleep_duration, body_movements, breathing_disturbances, consistency,
-    sleep_debt, hrv, heart_rate, breath_rate) plus an overview score for
-    that period. Rather than create 8 additional entities per granularity,
-    this exposes the period's overview score as the state and the full
-    metric summary as extra attributes — a dashboard-friendly attribute
-    structure per the app's own grouping.
+    The period's eight metrics are summarised in the attributes
+    (``parsing.period_attributes``) rather than as extra entities.
     """
 
     _attr_native_unit_of_measurement = "points"
@@ -942,7 +525,6 @@ class OrionTrendScoreSensor(OrionBaseEntity, SensorEntity):
         super().__init__(coordinator, device_id)
         self._granularity = granularity
         self._is_partner = is_partner
-        self._comparison_key = f"vs_prior_{granularity}"
         self._attr_icon = _TREND_ICONS[granularity]
         label = _TREND_LABELS[granularity]
         if is_partner:
@@ -952,91 +534,16 @@ class OrionTrendScoreSensor(OrionBaseEntity, SensorEntity):
             self._attr_unique_id = f"{device_id}_{granularity}_sleep_score"
             self._attr_translation_key = f"{label}_sleep_score"
 
-    def _period(self) -> dict | None:
-        if self._granularity == "week":
-            return (
-                self.coordinator.get_partner_weekly_insights()
-                if self._is_partner
-                else self.coordinator.get_weekly_insights()
-            )
-        return (
-            self.coordinator.get_partner_monthly_insights()
-            if self._is_partner
-            else self.coordinator.get_monthly_insights()
+    @property
+    def native_value(self) -> int | float | None:
+        return self.coordinator.period_score(self._granularity, partner=self._is_partner)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        period = self.coordinator.latest_period(
+            self._granularity, partner=self._is_partner
         )
-
-    @property
-    def native_value(self) -> int | None:
-        period = self._period()
-        if not period:
-            return None
-        return (period.get("overview") or {}).get("score")
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any] | None:
-        period = self._period()
-        if not period:
-            return None
-        overview = period.get("overview") or {}
-        attrs: dict[str, Any] = {
-            "rating": overview.get("rating"),
-            "color": overview.get("color"),
-            "award": overview.get("award"),
-            "state": overview.get("state"),
-            "start_date": period.get("start_date"),
-            "end_date": period.get("end_date"),
-            "days_with_data": period.get("days_with_data"),
-        }
-        attrs.update(_v3_metric_summary(period, self._comparison_key))
-        return {k: v for k, v in attrs.items() if v is not None} or None
-
-
-class OrionWebSocketStateSensor(OrionBaseEntity, SensorEntity):
-    """Diagnostic sensor exposing the live-device WebSocket state.
-
-    Mirrors the Android app's ``connectionState`` enum. Useful for
-    automations that should pause when the device is unreachable.
-    """
-
-    _attr_translation_key = "websocket_state"
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:lan-connect"
-
-    def __init__(
-        self,
-        coordinator: OrionDataUpdateCoordinator,
-        device_id: str,
-    ) -> None:
-        super().__init__(coordinator, device_id)
-        self._attr_unique_id = f"{device_id}_websocket_state"
-
-    def _serial(self) -> str | None:
-        device = self._get_device()
-        return device.get("serial_number")
-
-    @property
-    def native_value(self) -> str | None:
-        serial = self._serial()
-        if not serial:
-            return None
-        return self.coordinator.ws_state(serial)
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any] | None:
-        serial = self._serial()
-        if not serial:
-            return None
-        last_at = self.coordinator.ws_last_message_at(serial)
-        if not last_at:
-            return {"seconds_since_last_message": None}
-        import time
-
-        return {"seconds_since_last_message": round(time.monotonic() - last_at, 1)}
-
-    @property
-    def available(self) -> bool:
-        # Always show the state — that's the whole point of this sensor.
-        return True
+        return _non_empty(parsing.period_attributes(period, self._granularity))
 
 
 class _OrionLiveSensorBase(OrionBaseEntity, SensorEntity):
@@ -1057,7 +564,7 @@ class _OrionLiveSensorBase(OrionBaseEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        # Available whenever we've seen any live frame for this device.
+        # Available once the live state reports this topper sensor.
         return (
             self.coordinator.sensor_status_text(self._device_id, self._sensor_name)
             is not None
@@ -1081,12 +588,11 @@ class _OrionLiveSensorBase(OrionBaseEntity, SensorEntity):
 class OrionLiveHeartRateSensor(_OrionLiveSensorBase):
     """Realtime heart-rate reading from one topper sensor.
 
-    Sourced from the WS ``status.sensors.<sensor>.heart_rate`` field.
+    Sourced from the live state's ``status.sensors.<sensor>.heart_rate``.
     The raw value is 0 when the bed is empty and 255 when the sensor
     has no reading yet — both are mapped to ``None`` so automations
     don't react to sentinels. This is distinct from the post-session
-    ``heart_rate_avg`` insight sensor, which only updates after Orion's
-    cloud aggregates a completed session.
+    ``heart_rate_avg`` insight sensor, which reads the night's average.
     """
 
     # HR isn't one of HA's built-in sensor device classes, so leave
@@ -1156,12 +662,11 @@ class OrionSensorStatusTextSensor(_OrionLiveSensorBase):
 
 
 class OrionMeasuredZoneTempSensor(OrionBaseEntity, SensorEntity):
-    """Real-time measured bed temperature for one zone from the WS stream.
+    """Measured bed temperature for one zone.
 
-    Reads ``status.zones[].temp`` from the live_device payload — the actual
-    temperature the hardware measures, updated every ~2s via WebSocket.
-    Distinct from the zone setpoint (``zones[].temp``) returned by
-    ``get_zone_live()``.
+    Reads ``status.zones[].temp`` from ``GET /v1/devices/{device_id}`` (the
+    temperature the hardware measures, read every live interval). Distinct
+    from the zone setpoint (``zones[].temp``).
     """
 
     _attr_device_class = SensorDeviceClass.TEMPERATURE
@@ -1183,11 +688,11 @@ class OrionMeasuredZoneTempSensor(OrionBaseEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self.coordinator.get_zone_measured(self._device_id, self._zone_id) is not None
+        return self.coordinator.zone_measured(self._device_id, self._zone_id) is not None
 
     @property
     def native_value(self) -> float | None:
-        zone = self.coordinator.get_zone_measured(self._device_id, self._zone_id)
+        zone = self.coordinator.zone_measured(self._device_id, self._zone_id)
         if zone is None:
             return None
         temp = zone.get("temp")
@@ -1195,7 +700,7 @@ class OrionMeasuredZoneTempSensor(OrionBaseEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        zone = self.coordinator.get_zone_measured(self._device_id, self._zone_id)
+        zone = self.coordinator.zone_measured(self._device_id, self._zone_id)
         if not zone:
             return None
         thermal_state = zone.get("thermal_state")
@@ -1205,7 +710,8 @@ class OrionMeasuredZoneTempSensor(OrionBaseEntity, SensorEntity):
 class OrionZoneThermalStateSensor(OrionBaseEntity, SensorEntity):
     """Thermal operating state for one zone (standby / heating / cooling).
 
-    Reads ``status.zones[].thermal_state`` from the live WS payload.
+    Reads ``status.zones[].thermal_state`` from the live state; created only
+    when the hub reports it (not in the official spec).
     Only ``standby`` has been observed in captures; ``heating`` and
     ``cooling`` are expected but unconfirmed.
     """
@@ -1226,24 +732,20 @@ class OrionZoneThermalStateSensor(OrionBaseEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self.coordinator.get_zone_measured(self._device_id, self._zone_id) is not None
+        return self.coordinator.zone_measured(self._device_id, self._zone_id) is not None
 
     @property
     def native_value(self) -> str | None:
-        zone = self.coordinator.get_zone_measured(self._device_id, self._zone_id)
-        if zone is None:
-            return None
-        return zone.get("thermal_state")
+        return self.coordinator.zone_thermal_state(self._device_id, self._zone_id)
 
 
 class OrionZoneSleepScoreSensor(OrionBaseEntity, SensorEntity):
     """Sleep score for one side of the bed.
 
-    Reads the ``score`` from that zone's most recent sleep session so a
-    two-person bed gets a distinct left- and right-side score, instead of
-    the single account-level score the app shows in its overview. The
-    ``quality_rating`` attribute mirrors the app's Excellent/Good/Fair/Poor
-    label.
+    The latest scored day of the configured account sleeping on that zone
+    (``coordinator.zone_latest_day``); ``None`` when no configured key
+    sleeps there. ``quality_rating`` is the period's rating (Excellent/Good/
+    Fair/Poor), else the label for its score.
     """
 
     _attr_native_unit_of_measurement = "points"
@@ -1262,30 +764,25 @@ class OrionZoneSleepScoreSensor(OrionBaseEntity, SensorEntity):
         self._attr_unique_id = f"{device_id}_{zone_id}_sleep_score"
         self._attr_translation_key = f"sleep_score_{side}"
 
-    def _score(self) -> float | None:
-        session = self.coordinator.get_latest_session_for_zone(self._zone_id)
-        if not session:
-            return None
-        return session.get("score")
+    def _day(self) -> dict | None:
+        return self.coordinator.zone_latest_day(self._device_id, self._zone_id)
 
     @property
-    def native_value(self) -> float | None:
-        return self._score()
+    def native_value(self) -> int | float | None:
+        return parsing.day_score(self._day())[0]
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        quality = _score_quality(self._score())
+        quality = parsing.day_rating(self._day())
         return {"quality_rating": quality} if quality else None
 
 
 class OrionZoneHrvSensor(OrionBaseEntity, SensorEntity):
     """Heart-rate variability for one side of the bed.
 
-    Reads the current HRV value from that zone's most recent sleep session
-    so each side of a two-person bed gets its own entity. We surface the
-    single value the API reports (``hrv.average``) rather than min/max — at
-    the polling cadence this tracks the latest reading closely enough for
-    graphing and automations.
+    ``metrics.hrv.value`` (ms) of the latest scored day of the configured
+    account sleeping on that zone; ``None`` when no configured key sleeps
+    there.
     """
 
     _attr_native_unit_of_measurement = "ms"
@@ -1305,11 +802,10 @@ class OrionZoneHrvSensor(OrionBaseEntity, SensorEntity):
         self._attr_translation_key = f"hrv_{side}"
 
     @property
-    def native_value(self) -> float | None:
-        session = self.coordinator.get_latest_session_for_zone(self._zone_id)
-        if not session:
-            return None
-        return session.get("hrv", {}).get("average")
+    def native_value(self) -> int | float | None:
+        return parsing.metric_value(
+            self.coordinator.zone_latest_day(self._device_id, self._zone_id), "hrv"
+        )
 
 
 # ── Hub health (diagnostic) ───────────────────────────────────────────────
@@ -1386,13 +882,6 @@ HUB_HEALTH_SENSORS: tuple[OrionHubSensorDescription, ...] = (
         translation_key="water_fill",
         icon="mdi:water",
         value_fn=lambda health: health.water_fill,
-    ),
-    OrionHubSensorDescription(
-        key="led_brightness",
-        translation_key="led_brightness",
-        icon="mdi:brightness-6",
-        native_unit_of_measurement=PERCENTAGE,
-        value_fn=lambda health: health.led_brightness,
     ),
 )
 

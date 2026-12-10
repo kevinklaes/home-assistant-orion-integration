@@ -241,3 +241,30 @@ def test_fault_codes_map_to_faults(faults):
     assert len(faults.FAULTS) == 16
     assert set(faults.FAULT_CODES.values()) <= set(faults.FAULTS)
     assert faults.ZONE_FAULT_KEY in faults.FAULTS
+
+
+# ── Conditional live entities (REQ-025) ──────────────────────────────────
+
+SENSOR_PY = COMPONENT_DIR / "sensor.py"
+BINARY_SENSOR_PY = COMPONENT_DIR / "binary_sensor.py"
+
+
+def test_conditional_live_entities_exist_in_platforms(migration):
+    """Every row of ``CONDITIONAL_LIVE_ENTITIES`` names a suffix its
+    platform file builds, so creation and registry cleanup use one table."""
+    sources = {
+        "sensor": SENSOR_PY.read_text(encoding="utf-8"),
+        "binary_sensor": BINARY_SENSOR_PY.read_text(encoding="utf-8"),
+    }
+    for domain, suffix, _path in migration.CONDITIONAL_LIVE_ENTITIES:
+        tail = suffix
+        for prefix in ("{zone_id}_", "sensor1_", "sensor2_"):
+            if tail.startswith(prefix):
+                tail = tail[len(prefix) :]
+        assert tail in sources[domain], (domain, suffix)
+
+
+def test_platforms_use_the_conditional_filter():
+    for path, domain in ((SENSOR_PY, "sensor"), (BINARY_SENSOR_PY, "binary_sensor")):
+        text = path.read_text(encoding="utf-8")
+        assert f'entity_wanted(coordinator, device_id, "{domain}", entity.unique_id)' in text

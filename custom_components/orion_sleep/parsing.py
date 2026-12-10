@@ -747,3 +747,158 @@ def seconds_to_ms(seconds: Any) -> str | None:
     if mins > 0:
         return f"{mins}m {secs}s"
     return f"{secs}s"
+
+
+# ---------------------------------------------------------------------------
+# Entity values and attributes (sensor.py / binary_sensor.py read these, so
+# the entity classes hold no logic of their own)
+# ---------------------------------------------------------------------------
+
+COMPARISON_KEYS: tuple[str, ...] = ("vs_prior_day", "vs_prior_week", "vs_prior_month")
+
+# The eight metrics the official docs list for every period.
+METRIC_NAMES: tuple[str, ...] = (
+    "sleep_duration",
+    "body_movements",
+    "breathing_disturbances",
+    "consistency",
+    "sleep_debt",
+    "hrv",
+    "heart_rate",
+    "breath_rate",
+)
+
+
+def score_quality(score: Any) -> str | None:
+    """The app's label for a score: Excellent ≥ 90, Good ≥ 80, Fair ≥ 60, else
+    Poor (same thresholds as 1.x)."""
+    value = _number(score)
+    if value is None:
+        return None
+    if value >= 90:
+        return "Excellent"
+    if value >= 80:
+        return "Good"
+    if value >= 60:
+        return "Fair"
+    return "Poor"
+
+
+def day_rating(period: Any) -> str | None:
+    """The period's ``overview.rating``, else the label for its score."""
+    score, rating = day_score(period)
+    return rating if rating is not None else score_quality(score)
+
+
+def metric_range_attributes(period: Any, name: str) -> dict[str, Any]:
+    """``min``/``max`` of a metric when it carries numbers for them, plus
+    ``range`` (``"48 - 61"``) when it carries both. Empty otherwise: the
+    official docs promise only ``value`` and ``unit``."""
+    block = metric(period, name)
+    if block is None:
+        return {}
+    low = _number(block.get("min"))
+    high = _number(block.get("max"))
+    attrs: dict[str, Any] = {}
+    if low is not None:
+        attrs["min"] = low
+    if high is not None:
+        attrs["max"] = high
+    if low is not None and high is not None:
+        attrs["range"] = f"{low} - {high}"
+    return attrs
+
+
+def metric_attributes(
+    period: Any,
+    name: str,
+    keys: tuple[str, ...] = (),
+    detail_keys: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Attributes of one metric, each only when present (not null).
+
+    ``insight`` (text), the ``comparisons`` (``vs_prior_day``/``week``/
+    ``month``), then ``keys`` read from the metric itself (e.g. ``need``,
+    ``status``) and ``detail_keys`` read from its ``details`` object.
+    """
+    block = metric(period, name)
+    if block is None:
+        return {}
+    attrs: dict[str, Any] = {}
+    insight = _text(block.get("insight"))
+    if insight is not None:
+        attrs["insight"] = insight
+    for key in keys:
+        if block.get(key) is not None:
+            attrs[key] = block[key]
+    details = _dict(block.get("details")) or {}
+    for key in detail_keys:
+        if details.get(key) is not None:
+            attrs[key] = details[key]
+    comparisons = _dict(block.get("comparisons")) or {}
+    for key in COMPARISON_KEYS:
+        if comparisons.get(key) is not None:
+            attrs[key] = comparisons[key]
+    return attrs
+
+
+def period_attributes(period: Any, granularity: str) -> dict[str, Any]:
+    """Attributes of a ``week``/``month`` score sensor.
+
+    The overview's ``rating``/``color``/``award``/``state``, the period's
+    dates and ``days_with_data``, and per metric ``{value, unit, insight,
+    comparison}`` where ``comparison`` is the one for this granularity
+    (``vs_prior_week`` for a week). Null entries are left out.
+    """
+    root = _dict(period)
+    if root is None:
+        return {}
+    overview = _dict(root.get("overview")) or {}
+    attrs: dict[str, Any] = {}
+    for key in ("rating", "color", "award", "state"):
+        if overview.get(key) is not None:
+            attrs[key] = overview[key]
+    for key in ("start_date", "end_date", "days_with_data"):
+        if root.get(key) is not None:
+            attrs[key] = root[key]
+    comparison_key = f"vs_prior_{granularity}"
+    for name in METRIC_NAMES:
+        block = metric(root, name)
+        if block is None:
+            continue
+        comparisons = _dict(block.get("comparisons")) or {}
+        attrs[name] = {
+            "value": block.get("value"),
+            "unit": block.get("unit"),
+            "insight": block.get("insight"),
+            "comparison": comparisons.get(comparison_key),
+        }
+    return attrs
+
+
+def phase_time(night: Any, name: str) -> str | None:
+    """``time`` (``HH:MM``) of one phase of a night or week entry."""
+    entry = phase(night, name)
+    return entry["time"] if entry else None
+
+
+def phase_temp(night: Any, name: str) -> int | float | None:
+    """``temp_c`` of one phase of a night or week entry."""
+    entry = phase(night, name)
+    return entry["temp_c"] if entry else None
+
+
+def night_duration_text(night: Any) -> str | None:
+    """Bedtime to alarm of a night as ``"Xh Ym"`` (overnight aware)."""
+    minutes = schedule_duration(phase_time(night, "bedtime"), phase_time(night, "alarm"))
+    return minutes_to_hm(minutes)
+
+
+def bedtime_temp_attributes(night: Any) -> dict[str, Any]:
+    """``night_temp``/``dawn_temp`` (°C) of a night, each when present."""
+    attrs: dict[str, Any] = {}
+    for name in ("night", "dawn"):
+        value = phase_temp(night, name)
+        if value is not None:
+            attrs[f"{name}_temp"] = value
+    return attrs
