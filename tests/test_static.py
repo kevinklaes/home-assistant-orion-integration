@@ -20,7 +20,9 @@ STRINGS = COMPONENT_DIR / "strings.json"
 EN = COMPONENT_DIR / "translations" / "en.json"
 DIAGNOSTICS = COMPONENT_DIR / "diagnostics.py"
 
-NEW_KEYS = {
+# Hub-health entity names added in 1.1.0 (the sensor ``led_brightness`` moved
+# to the number platform in 2.0.0).
+HUB_KEYS = {
     "binary_sensor": (
         "hub_online",
         "firmware_update_available",
@@ -39,14 +41,57 @@ NEW_KEYS = {
         "problem_description",
         "error_codes",
         "water_fill",
-        "led_brightness",
         "sensor1_firmware",
         "sensor2_firmware",
     ),
 }
 
-def test_new_key_count():
-    assert sum(len(keys) for keys in NEW_KEYS.values()) == 18
+# Entity names added in 2.0.0.
+NEW_KEYS = {
+    "number": ("led_brightness",),
+    "switch": ("quiet_mode",),
+}
+
+# Entity names whose entities 2.0.0 removed (or, for the sensor
+# ``led_brightness``, moved to another platform).
+REMOVED_KEYS = {
+    "climate": ("bed_climate",),
+    "button": ("reboot",),
+    "sensor": (
+        "websocket_state",
+        "body_movement_rate",
+        "partner_body_movement_rate",
+        "current_temp_offset",
+        "partner_current_temp_offset",
+        "led_brightness",
+    ),
+}
+
+OFFSET_NAMES = {
+    "bedtime_temp_offset": "Bedtime Temperature Offset",
+    "phase_1_temp_offset": "Night Temperature Offset",
+    "phase_2_temp_offset": "Dawn Temperature Offset",
+    "wakeup_temp_offset": "Alarm Temperature Offset",
+}
+
+KEY_ERRORS = {
+    "invalid_key_format",
+    "invalid_auth",
+    "cannot_connect",
+    "api_unavailable",
+    "rate_limited",
+    "unknown",
+}
+
+
+def _load(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_key_counts():
+    assert sum(len(keys) for keys in HUB_KEYS.values()) == 17
+    assert sum(len(keys) for keys in NEW_KEYS.values()) == 2
+    assert sum(len(keys) for keys in REMOVED_KEYS.values()) == 8
 
 
 def test_strings_and_en_identical():
@@ -54,15 +99,76 @@ def test_strings_and_en_identical():
 
 
 @pytest.mark.parametrize("path", [STRINGS, EN], ids=["strings", "en"])
-def test_new_translation_keys_present(path):
-    entity = json.loads(path.read_text(encoding="utf-8"))["entity"]
+def test_entity_translation_keys_present(path):
+    entity = _load(path)["entity"]
     missing = []
-    for platform, keys in NEW_KEYS.items():
-        for key in keys:
-            entry = entity.get(platform, {}).get(key)
-            if not isinstance(entry, dict) or not entry.get("name"):
-                missing.append(f"{platform}.{key}")
+    for table in (HUB_KEYS, NEW_KEYS):
+        for platform, keys in table.items():
+            for key in keys:
+                entry = entity.get(platform, {}).get(key)
+                if not isinstance(entry, dict) or not entry.get("name"):
+                    missing.append(f"{platform}.{key}")
     assert not missing, missing
+
+
+@pytest.mark.parametrize("path", [STRINGS, EN], ids=["strings", "en"])
+def test_removed_translation_keys_absent(path):
+    entity = _load(path)["entity"]
+    present = [
+        f"{platform}.{key}"
+        for platform, keys in REMOVED_KEYS.items()
+        for key in keys
+        if key in entity.get(platform, {})
+    ]
+    assert not present, present
+
+
+def test_offset_slider_names():
+    numbers = _load(STRINGS)["entity"]["number"]
+    for key, name in OFFSET_NAMES.items():
+        assert numbers[key]["name"] == name
+        assert numbers[f"partner_{key}"]["name"] == f"Partner {name}"
+
+
+def test_config_flow_strings():
+    strings = _load(STRINGS)
+    config = strings["config"]
+    assert set(config["step"]) == {"user", "reauth_confirm"}
+    for step in ("user", "reauth_confirm"):
+        assert set(config["step"][step]["data"]) == {"api_key"}
+        description = config["step"][step]["description"]
+        assert "https://docs.orionsleep.com/api-keys" in description
+        assert "os_" in description
+    assert "API keys only" in config["step"]["reauth_confirm"]["description"]
+    assert KEY_ERRORS <= set(config["error"])
+    assert {"already_configured", "reauth_successful", "wrong_account"} <= set(
+        config["abort"]
+    )
+
+    options = strings["options"]
+    assert set(options["step"]) == {"init", "partner_api_key"}
+    assert set(options["step"]["init"]["data"]) == {
+        "scan_interval",
+        "live_scan_interval",
+        "zone_left",
+        "partner_action",
+    }
+    assert KEY_ERRORS <= set(options["error"])
+    assert set(strings["selector"]["partner_action"]["options"]) == {
+        "keep",
+        "set",
+        "remove",
+    }
+    assert set(strings["issues"]) == {
+        "partner_api_key_required",
+        "partner_api_key_invalid",
+    }
+
+
+def test_no_otp_strings():
+    text = STRINGS.read_text(encoding="utf-8").lower()
+    for word in ("verification code", "phone", "\"verify\"", "insights_days"):
+        assert word not in text, word
 
 
 def _to_redact_literal() -> set[str]:
