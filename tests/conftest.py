@@ -1,8 +1,9 @@
-"""Shared fixtures for the hub-health and fault-name unit tests.
+"""Shared fixtures for the unit tests.
 
 ``custom_components.orion_sleep`` cannot be imported outside Home Assistant
-(its ``__init__`` imports ``homeassistant``), so ``hub_health.py`` and
-``faults.py`` are loaded by file path. Neither has Home Assistant imports or
+(its ``__init__`` imports ``homeassistant``), so the standard-library modules
+(``hub_health.py``, ``faults.py``, ``api_errors.py``, ``parsing.py``,
+``migration.py``) are loaded by file path. None has Home Assistant imports or
 relative imports.
 """
 
@@ -19,9 +20,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 COMPONENT_DIR = REPO_ROOT / "custom_components" / "orion_sleep"
 HUB_HEALTH_PATH = COMPONENT_DIR / "hub_health.py"
 FAULTS_PATH = COMPONENT_DIR / "faults.py"
+API_ERRORS_PATH = COMPONENT_DIR / "api_errors.py"
+PARSING_PATH = COMPONENT_DIR / "parsing.py"
+MIGRATION_PATH = COMPONENT_DIR / "migration.py"
 
 MODULE_NAME = "orion_hub_health"
 FAULTS_MODULE_NAME = "orion_faults"
+API_ERRORS_MODULE_NAME = "orion_api_errors"
+PARSING_MODULE_NAME = "orion_parsing"
+MIGRATION_MODULE_NAME = "orion_migration"
 
 # Made-up identifiers. None of these belong to a real device or network.
 FAKE_SERIAL = "TESTSERIAL01"
@@ -59,6 +66,24 @@ def hh():
 def faults():
     """The faults module, loaded by path."""
     return _load_faults()
+
+
+@pytest.fixture(scope="session")
+def api_errors():
+    """The api_errors module, loaded by path."""
+    return _load_by_path(API_ERRORS_MODULE_NAME, API_ERRORS_PATH)
+
+
+@pytest.fixture(scope="session")
+def parsing():
+    """The parsing module, loaded by path."""
+    return _load_by_path(PARSING_MODULE_NAME, PARSING_PATH)
+
+
+@pytest.fixture(scope="session")
+def migration():
+    """The migration module, loaded by path."""
+    return _load_by_path(MIGRATION_MODULE_NAME, MIGRATION_PATH)
 
 
 _HEALTHY_FRAME = {

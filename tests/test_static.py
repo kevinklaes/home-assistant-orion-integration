@@ -7,7 +7,14 @@ import json
 
 import pytest
 
-from conftest import COMPONENT_DIR, FAULTS_PATH, HUB_HEALTH_PATH
+from conftest import (
+    API_ERRORS_PATH,
+    COMPONENT_DIR,
+    FAULTS_PATH,
+    HUB_HEALTH_PATH,
+    MIGRATION_PATH,
+    PARSING_PATH,
+)
 
 STRINGS = COMPONENT_DIR / "strings.json"
 EN = COMPONENT_DIR / "translations" / "en.json"
@@ -99,6 +106,15 @@ def test_hub_health_imports_standard_library_only():
 
 def test_faults_imports_standard_library_only():
     _assert_standard_library_only(FAULTS_PATH)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [API_ERRORS_PATH, PARSING_PATH, MIGRATION_PATH],
+    ids=["api_errors", "parsing", "migration"],
+)
+def test_new_modules_import_standard_library_only(path):
+    _assert_standard_library_only(path)
 
 
 FAULTS_HEADER = [
