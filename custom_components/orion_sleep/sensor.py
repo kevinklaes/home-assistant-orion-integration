@@ -187,7 +187,7 @@ SLEEP_STAGE_MINUTES_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...
     ),
 )
 
-# Trend metrics of the same day period (1.x read these from /v3/insights).
+# Trend metrics of the same day period (1.x read these from the v3 trends call).
 TREND_METRIC_SENSOR_DESCRIPTIONS: tuple[OrionSensorEntityDescription, ...] = (
     OrionSensorEntityDescription(
         key="breathing_disturbances",

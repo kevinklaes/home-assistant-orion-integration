@@ -190,8 +190,43 @@ def _to_redact_literal() -> set[str]:
     raise AssertionError("TO_REDACT not found in diagnostics.py")
 
 
+# The 2.0.0 redaction set (plan part 7, REQ-028): API keys, leftover 1.x
+# token fields, account and device identifiers, and status.network PII.
+EXPECTED_TO_REDACT = {
+    "api_key",
+    "partner_api_key",
+    "access_token",
+    "refresh_token",
+    "partner_access_token",
+    "partner_refresh_token",
+    "auth_value",
+    "partner_auth_value",
+    "email",
+    "phone",
+    "user_id",
+    "id",
+    "session_id",
+    "decision_id",
+    "serial_number",
+    "name",
+    "first_name",
+    "last_name",
+    "return_device_id",
+    "ip",
+    "mac",
+}
+
+
 def test_diagnostics_redaction():
-    assert {"name", "ip", "mac"} <= _to_redact_literal()
+    redact = _to_redact_literal()
+    assert {"name", "ip", "mac"} <= redact
+    assert redact == EXPECTED_TO_REDACT
+
+
+def test_diagnostics_never_dumps_the_client():
+    text = DIAGNOSTICS.read_text(encoding="utf-8")
+    assert "api_client" not in text
+    assert "_api_key" not in text.replace('"partner_api_key"', "")
 
 
 def _assert_standard_library_only(path):

@@ -1,19 +1,18 @@
-"""Switch platform for Orion Sleep."""
+"""Switch platform for Orion Sleep: Power, Away Mode, Sleep Schedule, Quiet Mode."""
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from . import parsing
 from .coordinator import OrionDataUpdateCoordinator
 from .entity import OrionBaseEntity
-
-_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
@@ -32,9 +31,9 @@ async def async_setup_entry(
         entities.append(OrionPowerSwitch(coordinator, device_id))
         entities.append(OrionAwayModeSwitch(coordinator, device_id))
         entities.append(OrionScheduleSwitch(coordinator, device_id))
-        # Away mode and the schedule enable flag are per-user, not per-device.
-        # When a partner (second-side) account is linked, expose the partner's
-        # own away toggle and schedule switch driven by the partner account.
+        entities.append(OrionQuietModeSwitch(coordinator, device_id))
+        # Away mode and the schedule belong to an account, not the device:
+        # a partner key gets its own pair, written with the partner's key.
         if coordinator.has_partner:
             entities.append(
                 OrionAwayModeSwitch(coordinator, device_id, is_partner=True)
@@ -47,14 +46,10 @@ async def async_setup_entry(
 
 
 class OrionPowerSwitch(OrionBaseEntity, SwitchEntity):
-    """Switch to turn the Orion mattress topper on/off.
+    """Whole-bed power: on when every zone is on.
 
-    Uses the canonical power primitive `PUT /v1/devices/{id}/live` to
-    set all zones on/off in one call. This is distinct from Away Mode,
-    which is a presence/schedule override.
-
-    State is derived from each zone's `on` / `is_on` field returned by
-    `GET /v1/devices`.
+    Writes every zone's ``on`` in one ``PUT /v1/devices/{device_id}/zones``
+    call (one request for several zones, as the rate-limit page asks).
     """
 
     _attr_translation_key = "power"
@@ -70,62 +65,43 @@ class OrionPowerSwitch(OrionBaseEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool | None:
-        """Return True if the device is on."""
+        """Return True if every zone is on."""
         return self.coordinator.is_device_on(self._device_id)
 
-    def _device(self) -> dict | None:
-        """Return the device dict for this entity, or None."""
-        for device in self.coordinator.devices:
-            if device.get("id") == self._device_id:
-                return device
-        return None
+    def _zone_ids(self) -> list[str]:
+        live = self.coordinator.live_devices.get(self._device_id)
+        zone_ids = list(parsing.zone_setpoints(live))
+        if not zone_ids:
+            zone_ids = list(parsing.zone_user_ids(self._get_device()))
+        return zone_ids
 
     async def _set_power(self, on: bool) -> None:
-        """Send on=<bool> to every zone via PUT /v1/devices/{serial}/live."""
-        device = self._device()
-        if not device:
-            return
-        # The /live endpoints use serial_number in the path, NOT the UUID.
-        serial = device.get("serial_number")
-        zone_ids = [z.get("id") for z in device.get("zones", []) if z.get("id")]
-        if not serial or not zone_ids:
-            return
-        await self.coordinator.api_client.update_live_device_zones(
-            device_serial=serial,
-            zones=[{"id": zid, "on": on} for zid in zone_ids],
+        action = "Turn bed on" if on else "Turn bed off"
+        zone_ids = self._zone_ids()
+        if not zone_ids:
+            raise HomeAssistantError(f"{action} failed: no zones known for the bed")
+        client = self.coordinator.api_client
+        answer = await self.coordinator.async_write(
+            action,
+            lambda: client.set_zones(
+                self._device_id, [{"id": zone_id, "on": on} for zone_id in zone_ids]
+            ),
         )
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_apply_zones(self._device_id, answer)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn on the device via PUT /v1/devices/{serial}/live."""
+        """Turn every zone on."""
         await self._set_power(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Turn off the device via PUT /v1/devices/{serial}/live."""
+        """Turn every zone off."""
         await self._set_power(False)
 
 
-class OrionAwayModeSwitch(OrionBaseEntity, SwitchEntity):
-    """Switch to control the user's away mode.
+class _AccountSwitch(OrionBaseEntity, SwitchEntity):
+    """A switch backed by one account's data (primary key or partner key)."""
 
-    When away mode is ON, the user is marked as away and the device
-    stops heating/cooling. Zones lose their user assignment.
-
-    When away mode is OFF, the user is marked as present and the device
-    resumes normal operation.
-
-    Away mode is **distinct from the Power switch**. The mattress can be
-    powered off without the user being marked away (e.g. the schedule's
-    turn_off action just ran), so this switch reads the authoritative
-    signal from ``zones[*].user`` on ``/v1/devices`` — null across all
-    zones means away, populated means present. Deriving away from
-    ``is_device_on`` would desync the switch and cause
-    ``POST /v1/sleep-configurations/user-away`` to return
-    ``400 "User has no previous device to return to"`` when a click
-    results in a no-op toggle.
-    """
-
-    _attr_icon = "mdi:home-export-outline"
+    _key: str
 
     def __init__(
         self,
@@ -135,124 +111,143 @@ class OrionAwayModeSwitch(OrionBaseEntity, SwitchEntity):
     ) -> None:
         super().__init__(coordinator, device_id)
         self._is_partner = is_partner
-        if is_partner:
-            self._attr_translation_key = "partner_away_mode"
-            self._attr_unique_id = f"{device_id}_partner_away_mode"
-        else:
-            self._attr_translation_key = "away_mode"
-            self._attr_unique_id = f"{device_id}_away_mode"
+        key = f"partner_{self._key}" if is_partner else self._key
+        self._attr_translation_key = key
+        self._attr_unique_id = f"{device_id}_{key}"
+
+    def _client(self):
+        client = (
+            self.coordinator.partner_api_client
+            if self._is_partner
+            else self.coordinator.api_client
+        )
+        if client is None:
+            raise HomeAssistantError("No Orion API key configured for this account")
+        return client
+
+
+class OrionAwayModeSwitch(_AccountSwitch):
+    """Away mode of the key owner's account (``GET /v1/sleep-configuration``).
+
+    On means away. A toggle to the state the API already reports is skipped
+    (no request); a real toggle the API refuses (400 ``invalid``, e.g. "no
+    saved device to return to") is shown as a failed action.
+    """
+
+    _key = "away_mode"
+    _attr_icon = "mdi:home-export-outline"
+
+    def _away(self) -> dict | None:
+        return self.coordinator.away_state(partner=self._is_partner)
 
     @property
     def is_on(self) -> bool | None:
-        """Return True if this side's user is currently marked away."""
-        if self._is_partner:
-            return self.coordinator.is_partner_away(self._device_id)
-        return self.coordinator.is_user_away(self._device_id)
+        """Return True if the account is marked away."""
+        away = self._away()
+        return away.get("is_away") if away else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        away = self._away()
+        if not away:
+            return None
+        return {
+            "returns_at": away.get("returns_at"),
+            "return_device_id": away.get("return_device_id"),
+        }
 
     async def _set_away(self, is_away: bool) -> None:
-        """Call set_user_away, tolerating the no-op 400 from the server.
-
-        The Orion API returns ``400 "User has no previous device to
-        return to"`` when called with ``is_away=False`` on a user who's
-        already present. Swallow that specific error so a redundant
-        toggle (e.g. after an automation re-asserts state) isn't a hard
-        failure in the HA UI.
-        """
-        from .api import OrionApiError
-
-        if self._is_partner:
-            api_client = self.coordinator.partner_api_client
-            user_id = self.coordinator.partner_user_id
-        else:
-            api_client = self.coordinator.api_client
-            user_id = self.coordinator.user_id
-        if api_client is None or not user_id:
-            _LOGGER.error("No account available to set away mode")
+        if self.is_on is is_away:
             return
-
-        try:
-            await api_client.set_user_away(
-                user_id=user_id,
-                is_away=is_away,
-            )
-        except OrionApiError as err:
-            message = str(err)
-            if "has no previous device to return to" in message:
-                _LOGGER.debug(
-                    "set_user_away(%s) was a no-op; server state already matched",
-                    is_away,
-                )
-            else:
-                raise
-        await self.coordinator.async_request_refresh()
+        client = self._client()
+        await self.coordinator.async_write(
+            "Set away mode" if is_away else "Return from away mode",
+            lambda: client.set_away(is_away),
+            partner=self._is_partner,
+        )
+        await self.coordinator.async_refresh_sleep_configuration(
+            partner=self._is_partner
+        )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Enable away mode (mark user as away, device stops)."""
+        """Mark the account away."""
         await self._set_away(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Disable away mode (mark user as present, device resumes)."""
+        """Return the account from away."""
         await self._set_away(False)
 
 
-class OrionScheduleSwitch(OrionBaseEntity, SwitchEntity):
-    """Switch entity for sleep schedule active state.
+class OrionScheduleSwitch(_AccountSwitch):
+    """Whether tonight's schedule is enabled (``tonight().enabled``).
 
-    Real schedule data is keyed by user_id, with each day having
-    bedtime_is_active and wakeup_is_active fields. This switch reflects
-    whether today's schedule has bedtime_is_active set.
+    Writes ``PUT /v1/schedules {week: [{day, enabled}]}`` for today's
+    weekday only.
     """
 
+    _key = "sleep_schedule"
     _attr_icon = "mdi:calendar-clock"
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return True if tonight's schedule is enabled."""
+        night = self.coordinator.tonight_schedule(partner=self._is_partner)
+        enabled = night.get("enabled") if night else None
+        return enabled if isinstance(enabled, bool) else None
+
+    async def _set_enabled(self, enabled: bool) -> None:
+        action = "Turn sleep schedule on" if enabled else "Turn sleep schedule off"
+        day = self.coordinator.schedule_day_name(partner=self._is_partner)
+        if day is None:
+            raise HomeAssistantError(f"{action} failed: no schedule loaded yet")
+        client = self._client()
+        answer = await self.coordinator.async_write(
+            action,
+            lambda: client.update_schedules([{"day": day, "enabled": enabled}]),
+            partner=self._is_partner,
+        )
+        await self.coordinator.async_apply_schedules(answer, partner=self._is_partner)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Enable tonight's schedule."""
+        await self._set_enabled(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Disable tonight's schedule."""
+        await self._set_enabled(False)
+
+
+class OrionQuietModeSwitch(OrionBaseEntity, SwitchEntity):
+    """Quiet mode of the bed (``quiet_mode``; ``PATCH …/settings``)."""
+
+    _attr_translation_key = "quiet_mode"
+    _attr_icon = "mdi:volume-off"
 
     def __init__(
         self,
         coordinator: OrionDataUpdateCoordinator,
         device_id: str,
-        is_partner: bool = False,
     ) -> None:
         super().__init__(coordinator, device_id)
-        self._is_partner = is_partner
-        if is_partner:
-            self._attr_translation_key = "partner_sleep_schedule"
-            self._attr_unique_id = f"{device_id}_partner_sleep_schedule"
-        else:
-            self._attr_translation_key = "sleep_schedule"
-            self._attr_unique_id = f"{device_id}_sleep_schedule"
-
-    def _schedule(self) -> dict | None:
-        if self._is_partner:
-            return self.coordinator.get_partner_today_schedule()
-        return self.coordinator.get_today_schedule()
-
-    def _api_client(self):
-        if self._is_partner:
-            return self.coordinator.partner_api_client
-        return self.coordinator.api_client
+        self._attr_unique_id = f"{device_id}_quiet_mode"
 
     @property
     def is_on(self) -> bool | None:
-        """Return True if today's sleep schedule is active."""
-        schedule = self._schedule()
-        if not schedule:
-            return None
-        return schedule.get("bedtime_is_active", False)
+        """Return True if quiet mode is on."""
+        return self.coordinator.quiet_mode(self._device_id)
 
-    async def _set_enabled(self, enabled: bool) -> None:
-        api_client = self._api_client()
-        if api_client is None:
-            _LOGGER.error("No account available to update sleep schedule")
-            return
-        await api_client.update_sleep_schedule(
-            {"enabled": enabled},
-            action="enable" if enabled else "disable",
+    async def _set_quiet(self, quiet: bool) -> None:
+        client = self.coordinator.api_client
+        answer = await self.coordinator.async_write(
+            "Turn quiet mode on" if quiet else "Turn quiet mode off",
+            lambda: client.update_device_settings(self._device_id, quiet_mode=quiet),
         )
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_apply_settings(self._device_id, answer)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Enable the sleep schedule."""
-        await self._set_enabled(True)
+        """Turn quiet mode on."""
+        await self._set_quiet(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Disable the sleep schedule."""
-        await self._set_enabled(False)
+        """Turn quiet mode off."""
+        await self._set_quiet(False)
