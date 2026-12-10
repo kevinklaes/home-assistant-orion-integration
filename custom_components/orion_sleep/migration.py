@@ -9,15 +9,14 @@ Standard library only, no relative imports.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable
 from typing import Any
 
 API_KEY_PREFIX = "os_"
 AUTH_METHOD_API_KEY = "api_key"
 
-# Entry data keys (same strings as const.py; repeated here so this module
-# stays import-free).
+# Entry data keys. This is their only definition: const.py re-exports them,
+# so this module stays import-free.
 CONF_AUTH_METHOD = "auth_method"
 CONF_AUTH_VALUE = "auth_value"
 CONF_API_KEY = "api_key"
@@ -218,20 +217,18 @@ def _expand(suffix: str, zone_ids: Iterable[str]) -> list[str]:
 def retired_unique_ids(
     device_id: str,
     zone_ids: Iterable[str],
-    has_partner: bool,
     live_paths: set[str] | None,
 ) -> set[tuple[str, str]]:
     """``(domain, unique_id)`` pairs to delete from the entity registry.
 
     Always the :data:`RETIRED_SUFFIXES` entities (partner twins included:
     no 2.0.0 entity uses those ids, whether or not a partner is configured
-    now; ``has_partner`` does not change the result). Conditional live
+    now). Conditional live
     entities whose path is missing are added only when ``live_paths`` is not
     ``None``; pass ``None`` unless the setup-time live-state answer had
     ``status.online is True`` (``parsing.live_paths`` does this), so an
     offline hub or a failed read never deletes entities.
     """
-    del has_partner  # Documented above: it does not change the result.
     zones = [z for z in zone_ids if isinstance(z, str) and z]
     result = {(domain, f"{device_id}_{suffix}") for domain, suffix in RETIRED_SUFFIXES}
     if live_paths is None:
@@ -243,31 +240,3 @@ def retired_unique_ids(
             result.add((domain, f"{device_id}_{expanded}"))
     return result
 
-
-# ---------------------------------------------------------------------------
-# Spec coverage
-# ---------------------------------------------------------------------------
-
-_TEMPLATE = re.compile(r"\{[^}]*\}")
-
-
-def _normalize_path(path: str) -> str:
-    path = path.split("?", 1)[0].strip()
-    if len(path) > 1:
-        path = path.rstrip("/")
-    return _TEMPLATE.sub("{}", path)
-
-
-def api_paths_in_spec(paths: Iterable[str], spec_paths: Iterable[str]) -> list[str]:
-    """Return the request paths that are **not** in the official spec.
-
-    Path templates match whatever their parameter names
-    (``/v1/devices/{device_id}`` matches ``/v1/devices/{id}``); a query
-    string is ignored. An empty list means every path is documented.
-    """
-    known = {_normalize_path(p) for p in spec_paths if isinstance(p, str)}
-    missing: list[str] = []
-    for path in paths:
-        if not isinstance(path, str) or _normalize_path(path) not in known:
-            missing.append(path)
-    return missing

@@ -3,11 +3,7 @@ REQ-016, REQ-025). All values are made up."""
 
 from __future__ import annotations
 
-import json
-
 import pytest
-
-from conftest import REPO_ROOT
 
 DEVICE = "dev-test-1"
 ZONES = ("zone_a", "zone_b")
@@ -181,14 +177,13 @@ ALWAYS = {
 }
 
 
-@pytest.mark.parametrize("has_partner", [True, False])
-def test_retired_without_live_paths_is_fixed_set(migration, has_partner):
-    assert migration.retired_unique_ids(DEVICE, ZONES, has_partner, None) == ALWAYS
+def test_retired_without_live_paths_is_fixed_set(migration):
+    assert migration.retired_unique_ids(DEVICE, ZONES, None) == ALWAYS
 
 
 def test_all_paths_present_retires_only_fixed_set(migration):
     paths = {path for _, _, path in migration.CONDITIONAL_LIVE_ENTITIES}
-    assert migration.retired_unique_ids(DEVICE, ZONES, False, paths) == ALWAYS
+    assert migration.retired_unique_ids(DEVICE, ZONES, paths) == ALWAYS
 
 
 def test_official_sample_retires_every_conditional_entity(migration, parsing):
@@ -199,7 +194,7 @@ def test_official_sample_retires_every_conditional_entity(migration, parsing):
         "quiet_mode": False,
         "status": {"online": True, "zones": [{"id": "zone_a", "temp": 26.8}, {"id": "zone_b", "temp": 28.1}]},
     }
-    retired = migration.retired_unique_ids(DEVICE, ZONES, False, parsing.live_paths(state))
+    retired = migration.retired_unique_ids(DEVICE, ZONES, parsing.live_paths(state))
     conditional = retired - ALWAYS
     assert ("sensor", f"{DEVICE}_zone_a_thermal_state") in conditional
     assert ("sensor", f"{DEVICE}_zone_b_thermal_state") in conditional
@@ -218,13 +213,13 @@ def test_offline_answer_retires_nothing_conditional(migration, parsing):
     # Design review R1: an offline hub may send a cut-down status.
     state = {"zones": [], "status": {"online": False}}
     assert parsing.live_paths(state) is None
-    assert migration.retired_unique_ids(DEVICE, ZONES, True, parsing.live_paths(state)) == ALWAYS
+    assert migration.retired_unique_ids(DEVICE, ZONES, parsing.live_paths(state)) == ALWAYS
 
 
 def test_partial_paths(migration, parsing, frame):
     del frame["status"]["sensors"]["sensor2"]
     del frame["status"]["network"]["uptime"]
-    retired = migration.retired_unique_ids(DEVICE, ZONES, False, parsing.live_paths(frame)) - ALWAYS
+    retired = migration.retired_unique_ids(DEVICE, ZONES, parsing.live_paths(frame)) - ALWAYS
     assert retired == {
         ("sensor", f"{DEVICE}_sensor2_live_heart_rate"),
         ("sensor", f"{DEVICE}_sensor2_live_breath_rate"),
@@ -237,7 +232,7 @@ def test_partial_paths(migration, parsing, frame):
 
 
 def test_full_1x_frame_retires_nothing_conditional(migration, parsing, frame):
-    assert migration.retired_unique_ids(DEVICE, ZONES, False, parsing.live_paths(frame)) == ALWAYS
+    assert migration.retired_unique_ids(DEVICE, ZONES, parsing.live_paths(frame)) == ALWAYS
 
 
 def test_live_field_available(migration):
@@ -269,42 +264,3 @@ def test_conditional_table_has_no_duplicates(migration):
     retired = set(migration.RETIRED_SUFFIXES)
     assert not retired & set(keys)
 
-
-# ---------------------------------------------------------------------------
-# api_paths_in_spec
-# ---------------------------------------------------------------------------
-
-
-def _spec_paths():
-    return json.loads((REPO_ROOT / "openapi.json").read_text(encoding="utf-8"))["paths"]
-
-
-def test_used_paths_are_in_official_spec(migration):
-    used = [
-        "/v1/devices",
-        "/v1/devices/{device_id}",
-        "/v1/devices/{device_id}/zones",
-        "/v1/devices/{device_id}/zones/{zone_id}",
-        "/v1/devices/{device_id}/settings",
-        "/v1/sleep-configuration",
-        "/v1/sleep-configuration/away",
-        "/v1/schedules",
-        "/v1/insights?granularity=day",
-        "/v1/intelligence/changes",
-    ]
-    assert migration.api_paths_in_spec(used, _spec_paths()) == []
-
-
-def test_template_names_do_not_matter(migration):
-    assert migration.api_paths_in_spec(["/v1/devices/{id}/zones/{z}"], _spec_paths()) == []
-
-
-def test_old_paths_are_reported(migration):
-    old = [
-        "/v1/auth/me",
-        "/v1/sleep-schedules",
-        "/v2/insights",
-        "/v1/devices/{serial}/live",
-        "/v1/devices/{device_id}/action",
-    ]
-    assert migration.api_paths_in_spec(old, _spec_paths()) == old

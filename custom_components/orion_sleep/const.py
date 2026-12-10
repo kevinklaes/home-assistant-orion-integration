@@ -1,5 +1,18 @@
 """Constants for the Orion Sleep integration."""
 
+# Entry-data key strings are defined once in migration.py (which must stay
+# import-free for the tests) and re-exported here.
+from .migration import (  # noqa: F401  (re-exported)
+    API_KEY_PREFIX,
+    AUTH_METHOD_API_KEY,
+    CONF_API_KEY,
+    CONF_AUTH_METHOD,
+    CONF_AUTH_VALUE,
+    CONF_PARTNER_API_KEY,
+    CONF_PARTNER_AUTH_METHOD,
+    CONF_PARTNER_AUTH_VALUE,
+    CONF_PARTNER_KEY_REQUIRED,
+)
 from .parsing import DEFAULT_RELATIVE_TEMP_TABLE  # noqa: F401  (re-exported)
 
 DOMAIN = "orion_sleep"
@@ -9,14 +22,9 @@ DOMAIN = "orion_sleep"
 API_BASE_URL = "https://api.orionsleep.com"
 REQUEST_TIMEOUT_SECONDS = 30
 
-# Auth: personal API keys (they start with "os_"), sent as a bearer token.
-AUTH_METHOD_API_KEY = "api_key"
-API_KEY_PREFIX = "os_"
-
-# Config entry data keys (stored in config_entry.data)
-CONF_AUTH_METHOD = "auth_method"  # always "api_key" from 2.0.0 on
-CONF_AUTH_VALUE = "auth_value"  # 1.x account email/phone, kept as a label
-CONF_API_KEY = "api_key"
+# Auth: personal API keys (they start with API_KEY_PREFIX, "os_"), sent as a
+# bearer token. CONF_AUTH_METHOD is always "api_key" from 2.0.0 on;
+# CONF_AUTH_VALUE keeps the 1.x account email/phone as a label.
 
 # Options flow keys
 # Slow cadence: devices, schedules, sleep configuration, insights and
@@ -36,15 +44,12 @@ MAX_LIVE_SCAN_INTERVAL = 300
 CONF_ZONE_LEFT = "zone_left"
 DEFAULT_ZONE_LEFT = "zone_a"  # zone_a is left by default; swap via options if needed
 
-# Partner account: its own API key in entry.data; the flag in entry.options
-# so that adding/removing a partner triggers the options-change reload path.
-CONF_PARTNER_AUTH_METHOD = "partner_auth_method"
-CONF_PARTNER_AUTH_VALUE = "partner_auth_value"
-CONF_PARTNER_API_KEY = "partner_api_key"
+# Partner account: its own API key in entry.data (CONF_PARTNER_API_KEY); the
+# flag in entry.options so that adding/removing a partner triggers the
+# options-change reload path. CONF_PARTNER_KEY_REQUIRED is set by the v1 -> v2
+# migration for a partner that signed in with a code: the official API needs
+# the partner's own key, so the user is asked for one.
 CONF_PARTNER_CONFIGURED = "partner_configured"  # bool in options; triggers reload
-# Set by the v1 -> v2 migration for a partner that signed in with a code:
-# the official API needs the partner's own key, so the user is asked for one.
-CONF_PARTNER_KEY_REQUIRED = "partner_key_required"
 
 # Repairs issues (translation keys; the issue id adds the entry id).
 ISSUE_PARTNER_KEY_REQUIRED = "partner_api_key_required"

@@ -164,7 +164,6 @@ def _async_remove_retired_entities(
         retired |= migration.retired_unique_ids(
             device_id,
             parsing.zone_user_ids(device).keys(),
-            coordinator.has_partner,
             coordinator.live_paths(device_id),
         )
     if not retired:

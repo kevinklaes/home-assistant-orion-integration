@@ -205,3 +205,40 @@ def test_old_spec_is_gone():
     assert not (REPO_ROOT / "openapi.yaml").exists()
     spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
     assert spec["info"]["x-source"]["url"] == "https://docs.orionsleep.com/openapi.json"
+
+
+# Path normalisation: template names and query strings do not matter.
+
+
+def test_used_paths_are_in_official_spec(spec_operations):
+    spec_paths = {path for _, path in spec_operations}
+    used = [
+        "/v1/devices",
+        "/v1/devices/{device_id}",
+        "/v1/devices/{device_id}/zones",
+        "/v1/devices/{device_id}/zones/{zone_id}",
+        "/v1/devices/{device_id}/settings",
+        "/v1/sleep-configuration",
+        "/v1/sleep-configuration/away",
+        "/v1/schedules",
+        "/v1/insights?granularity=day",
+        "/v1/intelligence/changes",
+    ]
+    assert [p for p in used if _normalise(p) not in spec_paths] == []
+
+
+def test_template_names_do_not_matter(spec_operations):
+    spec_paths = {path for _, path in spec_operations}
+    assert _normalise("/v1/devices/{id}/zones/{z}") in spec_paths
+
+
+def test_old_paths_are_not_in_spec(spec_operations):
+    spec_paths = {path for _, path in spec_operations}
+    old = [
+        "/v1/auth/me",
+        "/v1/sleep-schedules",
+        "/v2/insights",
+        "/v1/devices/{serial}/live",
+        "/v1/devices/{device_id}/action",
+    ]
+    assert [p for p in old if _normalise(p) not in spec_paths] == old
