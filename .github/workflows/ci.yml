@@ -9,7 +9,7 @@ jobs:
   python-ci:
     permissions:
       contents: read
-    uses: kevinklaes/shared-actions/.github/workflows/python-ci.yml@v1.4.0
+    uses: kevinklaes/shared-actions/.github/workflows/python-ci.yml@v1.12.2
     with:
       # Forgejo runner class: small (repo var CI_RUNS_ON)
       runs-on: ${{ vars.CI_RUNS_ON || '["small"]' }}
@@ -20,3 +20,13 @@ jobs:
         && python -m py_compile custom_components/orion_sleep/*.py
         && python -c "import orion_info"
       test-command: pytest
+
+  # Checks openspec/ and fails while a change is left unarchived.
+  # scripts/check-specs.sh runs the same checks locally; see "Specs" in the README.
+  specs:
+    permissions:
+      contents: read
+    uses: kevinklaes/shared-actions/.github/workflows/openspec-check.yml@v1.12.2
+    with:
+      runs-on: ${{ vars.CI_RUNS_ON_MICRO || vars.CI_RUNS_ON || '["small"]' }}
+      openspec-version: "2.4.1"

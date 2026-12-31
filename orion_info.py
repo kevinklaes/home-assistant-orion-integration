@@ -10,7 +10,8 @@ Authentication is a personal API key (it starts with ``os_``), created at
 https://docs.orionsleep.com/api-keys. The key is read from the
 ``ORION_API_KEY`` environment variable or from a file given with
 ``--api-key-file``; it is never printed, and neither is the
-``Authorization`` header.
+``Authorization`` header. Where an answer repeats the key, ``***`` is
+printed instead.
 
 Usage::
 
@@ -25,7 +26,8 @@ instead of a summary (use it to check fields the official spec describes
 only in prose, such as the live ``status`` block and sleep-stage keys).
 
 Each call is one request against the account's budget of 120 requests per
-minute. On a 429 the script prints the ``Retry-After`` wait and stops.
+minute. On a 429 the script prints the ``Retry-After`` wait and stops. It
+follows no redirects.
 
 Only the standard library is used.
 """
@@ -33,23 +35,25 @@ Only the standard library is used.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 API_BASE_URL = "https://api.orionsleep.com"
 API_KEY_ENV = "ORION_API_KEY"
 API_KEY_PREFIX = "os_"
 TIMEOUT_SECONDS = 30
+REDIRECTS = (301, 302, 303, 307, 308)
 
 
 class OrionCliError(Exception):
-    """A request failed; the message never contains the key."""
+    """No key, or a request failed. The message may repeat what Orion sent."""
 
 
 class RateLimited(OrionCliError):
@@ -68,6 +72,10 @@ def load_api_key(key_file: str | None) -> str:
             raw = Path(key_file).expanduser().read_text(encoding="utf-8")
         except OSError as err:
             raise OrionCliError(f"cannot read the API key file: {err.strerror}") from None
+        except UnicodeDecodeError:
+            raise OrionCliError("cannot read the API key file: it is not UTF-8 text") from None
+        except RuntimeError:  # from expanduser
+            raise OrionCliError("cannot read the API key file: no such home folder") from None
     else:
         raw = os.environ.get(API_KEY_ENV, "")
     key = raw.strip()
@@ -77,7 +85,55 @@ def load_api_key(key_file: str | None) -> str:
         )
     if not key.startswith(API_KEY_PREFIX) or any(ch.isspace() for ch in key):
         raise OrionCliError(f"that is not an Orion API key (keys start with {API_KEY_PREFIX})")
+    try:
+        key.encode("latin-1")  # as http.client sends it
+    except UnicodeEncodeError:
+        raise OrionCliError(
+            "that is not an Orion API key (it has a character that cannot be sent)"
+        ) from None
     return key
+
+
+def _in_json(text: str) -> str:
+    """The text as it is inside a JSON string."""
+    return json.dumps(text)[1:-1]
+
+
+class KeyMask:
+    """Puts ``***`` where the key would be printed."""
+
+    def __init__(self, key: str) -> None:
+        # As it is, inside JSON, and inside a list as Python writes it (with a
+        # single quote escaped or not). Each also as it is inside a path.
+        forms = {key, _in_json(key), repr(key)[1:-1], repr('"' + key)[2:-1]}
+        forms |= {quote(form, safe="") for form in forms}
+        # The longest first, because one can be the start of another.
+        self._forms = sorted(forms, key=len, reverse=True)
+
+    def text(self, text: str) -> str:
+        for form in self._forms:
+            text = text.replace(form, "***")
+        return text
+
+    def json(self, text: str) -> str:
+        """The same for the output of ``json.dumps``, which stays valid."""
+        for form in self._forms:
+            text = text.replace(_in_json(form), "***")
+        return text
+
+
+class _NoRedirects(HTTPRedirectHandler):
+    """Leaves every redirect unanswered, so that it ends in an ``HTTPError``."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def urlopen(request: Request, timeout: float) -> Any:
+    """``urllib.request.urlopen`` that follows no redirects."""
+    return build_opener(_NoRedirects).open(request, timeout=timeout)
 
 
 class OrionClient:
@@ -111,11 +167,21 @@ class OrionClient:
         except HTTPError as err:
             if err.code == 429:
                 raise RateLimited(path, err.headers.get("Retry-After")) from None
-            raise OrionCliError(f"GET {path}: {err.code} {_error_text(err.read())}") from None
+            if err.code in REDIRECTS:
+                raise OrionCliError(f"GET {path}: {err.code} redirect, not followed") from None
+            try:
+                reason = _error_text(err.read())
+            except (OSError, http.client.HTTPException):
+                reason = "(the reason could not be read)"
+            raise OrionCliError(f"GET {path}: {err.code} {reason}") from None
         except URLError as err:
             raise OrionCliError(f"GET {path}: connection failed ({err.reason})") from None
         except TimeoutError:
             raise OrionCliError(f"GET {path}: timed out") from None
+        except (OSError, http.client.IncompleteRead):
+            raise OrionCliError(f"GET {path}: connection dropped") from None
+        except http.client.HTTPException:
+            raise OrionCliError(f"GET {path}: request failed (the answer is not HTTP)") from None
         try:
             return json.loads(body)
         except ValueError:
@@ -292,18 +358,25 @@ def summarize_changes(body: Any) -> list[str]:
     return lines
 
 
-def _print_section(title: str, body: Any, summary, raw: bool) -> None:
-    print(f"== {title}")
+def _print_section(title: str, body: Any, summary, raw: bool, mask: KeyMask) -> None:
+    print(mask.text(f"== {title}"))
     if raw:
-        print(json.dumps(body, indent=2, sort_keys=True))
+        print(mask.json(json.dumps(body, indent=2, sort_keys=True)))
     else:
         for line in summary(body):
-            print(line)
+            print(mask.text(line))
     print()
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        """A usage error without ``message``, which repeats what was typed."""
+        self.print_usage(sys.stderr)
+        self.exit(2, "error: an argument is unknown, or its value is missing or wrong; see --help\n")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         description="Print an Orion account's devices, live state, schedules and insights "
         "through Orion's official API."
     )
@@ -337,9 +410,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        client = OrionClient(load_api_key(args.api_key_file))
+        key = load_api_key(args.api_key_file)
+    except OrionCliError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+
+    client = OrionClient(key)
+    mask = KeyMask(key)
+    try:
         devices = client.list_devices()
-        _print_section("devices", devices, summarize_devices, args.raw)
+        _print_section("devices", devices, summarize_devices, args.raw, mask)
         for device in _l(_d(devices).get("devices")):
             device_id = _d(device).get("id")
             if not device_id:
@@ -349,30 +429,34 @@ def main(argv: list[str] | None = None) -> int:
                 client.get_device_state(str(device_id)),
                 summarize_live,
                 args.raw,
+                mask,
             )
         _print_section(
             "sleep configuration",
             client.get_sleep_configuration(),
             summarize_sleep_configuration,
             args.raw,
+            mask,
         )
         _print_section(
-            "schedules", client.get_schedules(args.days), summarize_schedules, args.raw
+            "schedules", client.get_schedules(args.days), summarize_schedules, args.raw, mask
         )
         _print_section(
             "insights",
             client.get_insights(args.granularity, args.anchor, args.count, args.sessions),
             summarize_insights,
             args.raw,
+            mask,
         )
         _print_section(
             "intelligence changes",
             client.list_intelligence_changes(args.changes_limit),
             summarize_changes,
             args.raw,
+            mask,
         )
     except OrionCliError as err:
-        print(f"error: {err}", file=sys.stderr)
+        print(mask.text(f"error: {err}"), file=sys.stderr)
         return 1
     return 0
 

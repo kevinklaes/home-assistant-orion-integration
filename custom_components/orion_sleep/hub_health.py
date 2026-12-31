@@ -174,7 +174,7 @@ def _safety_descriptions(safety: dict) -> list[str]:
 
 
 def _problem_present(safety: dict) -> bool:
-    """Same test the ``device_problem`` binary sensor has always used."""
+    """Whether the hub reports an error or any code; ``device_problem`` uses it too."""
     return bool(safety.get("error")) or bool(_safety_codes(safety))
 
 
@@ -302,35 +302,24 @@ def pad_sensor_firmware_attributes(pad: PadSensorHealth) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
-# device_problem helpers (existing binary sensor, rule unchanged)
+# device_problem helpers
 # ---------------------------------------------------------------------------
 
 
-def _raw_safety(live: Any) -> tuple[bool, dict | None]:
-    """Return ``(has_payload, safety)`` for the ``device_problem`` rules."""
-    if not live or not isinstance(live, dict):
-        return False, None
-    status = live.get("status")
-    status = status if isinstance(status, dict) else {}
-    return True, _block(status.get("safety"))
+def _raw_safety(live: Any) -> dict | None:
+    """Return the live state's safety block, ``None`` when there is no usable one."""
+    return _sub(_sub(_block(live), "status"), "safety")
 
 
 def device_problem_is_on(live: Any) -> bool | None:
-    """``device_problem`` state: unchanged from the original entity rule."""
-    has_payload, safety = _raw_safety(live)
-    if not has_payload:
-        return None
-    if safety is None:
-        return False
-    if safety.get("error"):
-        return True
-    codes = safety.get("error_codes")
-    return bool(codes) if isinstance(codes, list) else False
+    """``device_problem`` state; ``None`` when the bed reports nothing about safety."""
+    safety = _raw_safety(live)
+    return None if safety is None else _problem_present(safety)
 
 
 def device_problem_attributes(live: Any) -> dict | None:
     """``device_problem`` attributes: ``error_codes`` plus ``error_descriptions``."""
-    _, safety = _raw_safety(live)
+    safety = _raw_safety(live)
     if safety is None:
         return None
     result: dict[str, Any] = {}

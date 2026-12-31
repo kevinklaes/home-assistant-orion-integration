@@ -14,6 +14,9 @@ home-assistant-orion-integration/
 ├── NOTICE                             # PolyForm NC Required Notice for faults.py
 ├── openapi.json                       # Orion's official spec, unmodified apart from info.x-source
 ├── orion_info.py                      # CLI: prints an account through the official API (stdlib only)
+├── openspec/                          # specs/<area>/spec.md: what the integration does today; changes/archive/: past changes
+├── scripts/
+│   └── check-specs.sh                 # Checks openspec/, as CI's `specs` job does
 ├── pyproject.toml / uv.lock           # uv project; pytest is a dev dependency
 ├── tests/                             # pytest unit tests (pure Python, no Home Assistant)
 │   ├── conftest.py                    # Loads the standard-library modules by file path
@@ -24,8 +27,10 @@ home-assistant-orion-integration/
 │   ├── test_parsing_live.py           # Live state, zone merges, status paths, away, intelligence
 │   ├── test_parsing_schedules.py      # Tonight's plan, phases, durations, offsets
 │   ├── test_spec_paths.py             # Every request in api.py / orion_info.py is an official operation
+│   ├── test_diagnostics.py            # Whole diagnostics download from invented data, with stand-ins for Home Assistant
 │   ├── test_faults.py                 # Fault names/advice, Problem state, entity compositions
 │   ├── test_hub_health.py             # Hub-health parsing, safety text, attribute builders
+│   ├── test_orion_info.py             # orion_info.py through its real main(), with urlopen replaced or servers on 127.0.0.1
 │   ├── test_restart_tracker.py        # Last Restart derivation rules
 │   └── test_static.py                 # Translations, TO_REDACT, import hygiene, licence header, platform filters
 ├── custom_components/
@@ -56,6 +61,8 @@ home-assistant-orion-integration/
 ```
 
 There is no `websocket.py` and no `button.py` any more.
+
+A change in behaviour changes its spec in `openspec/` in the same PR (see "Specs" in the README).
 
 ## Source-of-Truth Policy
 
@@ -214,7 +221,7 @@ writes go through coordinator write helpers:
 | Binary Sensor (diag) | Hub Online | `_hub_online` | `status.online` (documented) |
 | Binary Sensor | Sensor 1/2 On Bed | `_sensorN_on_bed` | **Cond.** `status_text != "left_bed"` |
 | Binary Sensor (diag) | Sensor 1/2 Problem | `_sensorN_problem` | **Cond.** `is_working` false |
-| Binary Sensor (diag) | Problem | `_problem` | **Cond.** `status.safety.error` / `error_codes`; attrs `error_codes`, `error_descriptions`, `error_names` |
+| Binary Sensor (diag) | Problem | `_problem` | **Cond.** `status.safety.error` / `error_codes`; `None` without a usable `status.safety` block; attrs `error_codes`, `error_descriptions`, `error_names` |
 | Binary Sensor (diag) | Firmware Update Available | `_firmware_update_available` | **Cond.** `status.pending_update.is_available` |
 | Binary Sensor (diag) | Firmware Update In Progress | `_firmware_update_in_progress` | **Cond.** `status.firmware_update.in_progress` |
 | Binary Sensor (diag) | Water Fill Mode | `_water_fill_mode` | **Cond.** top-level `is_in_water_fill_mode` |
@@ -251,7 +258,7 @@ Hub-health entities (all `EntityCategory.DIAGNOSTIC`) read `coordinator.hub_heal
 - Reauth (`reauth_confirm`): a new key; must belong to the same account (`wrong_account` otherwise); saved with `async_update_reload_and_abort(..., data_updates=)` (HA 2024.11).
 - Options: `scan_interval` (60–3600, default 600), `live_scan_interval` (10–300, default 30), `zone_left`, and a partner action (add/replace the partner key in step `partner_api_key`, or remove it). `insights_days` is gone.
 - Repairs issues: `partner_api_key_required` (migrated OTP partner, no key yet) and `partner_api_key_invalid` (partner key refused); both clear when a working partner key is saved or the partner is removed.
-- Diagnostics (`diagnostics.py`): `TO_REDACT` = `api_key`, `partner_api_key`, `access_token`, `refresh_token`, `partner_access_token`, `partner_refresh_token`, `auth_value`, `partner_auth_value`, `email`, `phone`, `user_id`, `id`, `session_id`, `decision_id`, `serial_number`, `name`, `first_name`, `last_name`, `return_device_id`, `ip`, `mac`. It dumps the coordinator's data after redaction (user-id keys anonymised), never the client.
+- Diagnostics (`diagnostics.py`): `TO_REDACT` = `api_key`, `partner_api_key`, `access_token`, `refresh_token`, `partner_access_token`, `partner_refresh_token`, `auth_value`, `partner_auth_value`, `email`, `phone`, `user_id`, `anonymousUserId`, `device_id`, `id`, `session_id`, `session_ids`, `decision_id`, `change_id`, `change_ids`, `event_id`, `event_ids`, `workflow_id`, `next`, `serial_number`, `name`, `first_name`, `last_name`, `return_device_id`, `ip`, `mac`, `timezone`. `zone_id`, `zone_ids` and `zone_left` name a side of the bed and stay. Before that, the user ids, device ids and serial numbers found in any section are replaced everywhere, ignoring case: people in a schedules answer become `user_1`, `user_2`, any other key that holds a known id becomes `id_1`, and in text the id becomes `**REDACTED**` (an id under 8 characters only where it is the whole key or text). It dumps a redacted copy of the coordinator's data, never the client. Home Assistant adds its own system details, including its time zone, to the same file.
 
 ## Testing
 
@@ -262,24 +269,24 @@ uv sync --locked
 uv run pytest
 ```
 
-The suite is pure Python and makes no network call. It covers `api_errors.py` (status/code → kind, `Retry-After`), `migration.py` (key check, v1 → v2 data and `unique_id`, retired and conditional entities), `parsing.py` (live state, zone merges, status paths, away, intelligence, schedules and tonight's plan, insights, sessions, offsets and display formats), `hub_health.py`, `faults.py`, the spec-path checks (`test_spec_paths.py`: every request in `api.py` and every `/v1` literal in `orion_info.py` is in `openapi.json`; the old host, WebSocket and token endpoints appear nowhere) and static checks (`strings.json` == `translations/en.json`, translation keys present/absent, `TO_REDACT`, stdlib-only imports, the `faults.py` licence header, platforms using the conditional filter). CI runs it as the `Run unit tests` step, after the lint one-liner:
+The suite is pure Python and never leaves the machine. It covers `api_errors.py` (status/code → kind, `Retry-After`), `migration.py` (key check, v1 → v2 data and `unique_id`, retired and conditional entities), `parsing.py` (live state, zone merges, status paths, away, intelligence, schedules and tonight's plan, insights, sessions, offsets and display formats), `hub_health.py`, `faults.py`, `diagnostics.py` (a whole download from invented data), `orion_info.py` (where the key comes from, output, errors), the spec-path checks (`test_spec_paths.py`: every request in `api.py` and every `/v1` literal in `orion_info.py` is in `openapi.json`; the old host, WebSocket and token endpoints appear nowhere) and static checks (`strings.json` == `translations/en.json`, translation keys present/absent, `TO_REDACT`, stdlib-only imports, the `faults.py` licence header, platforms using the conditional filter). CI runs it as the `Run unit tests` step, after the lint one-liner:
 
 ```bash
 python -c "import json; json.load(open('custom_components/orion_sleep/manifest.json')); json.load(open('hacs.json'))" && python -m py_compile custom_components/orion_sleep/*.py && python -c "import orion_info"
 ```
 
-The tests load `api_errors.py`, `parsing.py`, `migration.py`, `hub_health.py` and `faults.py` **by file path** (`importlib.util.spec_from_file_location` in `tests/conftest.py`). `import custom_components.orion_sleep.<x>` fails outside Home Assistant because the package `__init__.py` imports `homeassistant`, and adding Home Assistant as a dev dependency would pull in hundreds of packages. That is why these five modules must stay standard-library only with no relative imports, and why entity classes hold no logic of their own (they are not exercised by tests). Test frames are hand-written with made-up identifiers (`dev-test-1`, `user-test-a`, `TESTSERIAL01`); never paste a real capture into `tests/`.
+The tests load `api_errors.py`, `parsing.py`, `migration.py`, `hub_health.py` and `faults.py` **by file path** (`importlib.util.spec_from_file_location` in `tests/conftest.py`). `import custom_components.orion_sleep.<x>` fails outside Home Assistant because the package `__init__.py` imports `homeassistant`, and adding Home Assistant as a dev dependency would pull in hundreds of packages. That is why these five modules must stay standard-library only with no relative imports, and why entity classes hold no logic of their own (they are not exercised by tests). `test_diagnostics.py` runs the real `diagnostics.py` with small stand-ins for Home Assistant and the coordinator. `test_orion_info.py` runs the real `main()` of `orion_info.py` with `urlopen` replaced, where a request the test did not expect fails it, or with the real `urllib` against servers on 127.0.0.1, where no other address can be reached. Test frames are hand-written with made-up identifiers (`dev-test-1`, `user-test-a`, `TESTSERIAL01`); never paste a real capture into `tests/`.
 
 ### Live API checks
 
-`orion_info.py` (standard library only) prints what the official API returns for one account: devices, each device's live state, sleep configuration, schedules, insights and intelligence changes.
+`orion_info.py` (standard library only) prints what the official API returns for one account: devices, each device's live state, sleep configuration, schedules, insights and intelligence changes. Its behaviour is in `openspec/specs/command-line-check/spec.md`.
 
 ```bash
 ORION_API_KEY=os_... python orion_info.py          # summaries
 python orion_info.py --api-key-file PATH --raw     # full JSON
 ```
 
-Flags: `--api-key-file PATH`, `--raw`, `--days N` (schedule nights), `--granularity day|week|month`, `--anchor YYYY-MM-DD`, `--count N`, `--sessions` (`include_all_sessions=true`), `--changes-limit N`. It never prints the key or the `Authorization` header; on a 429 it prints the `Retry-After` wait and stops. One run costs 5 requests plus one per device. The OTP login, `~/.orion_tokens.json`, WebSocket and power/away probe flags of 1.x are gone.
+Flags: `--api-key-file PATH`, `--raw`, `--days N` (schedule nights), `--granularity day|week|month`, `--anchor YYYY-MM-DD`, `--count N`, `--sessions` (`include_all_sessions=true`), `--changes-limit N`. It never prints the key or the `Authorization` header (where an answer repeats the key, it prints `***`), and a usage error doesn't repeat what was typed. On a 429 it prints the `Retry-After` wait and stops, and it follows no redirects. One run costs 5 requests plus one per device. The OTP login, `~/.orion_tokens.json`, WebSocket and power/away probe flags of 1.x are gone.
 
 **First live check (after merge, before the GitHub release):** run `--raw` and confirm the live `status` sub-fields, the sleep-stage keys and metric attributes in insights, that a future `--anchor` is accepted, and that device ids match the 1.x ids (OQ-1, OQ-2). Record what you find in this file under an "observed on the wire" heading.
 

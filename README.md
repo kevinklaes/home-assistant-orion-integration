@@ -18,7 +18,7 @@ It uses Orion's official API (`https://api.orionsleep.com/v1`, documented at [do
 - **Hub health** (diagnostic): hub online, measured bed temperatures, water fill and, when the bed reports them, topper sensors, Wi-Fi signal, firmware, restarts and faults.
 - **Partner account**: a second person's own API key adds their insights, schedule, away mode and sliders.
 - **Polite polling**: about 3 requests a minute at the default settings, well inside Orion's limit of 120 per minute per account; on a 429 everything waits for `Retry-After`.
-- **Redacted diagnostics**: the download strips keys, ids, names, serial numbers and network details.
+- **Redacted diagnostics**: the download strips keys, ids, names, serial numbers, network details and the time zone of the Orion account.
 
 ## Installation
 
@@ -158,7 +158,12 @@ Created only when the bed's live state contains the field while the hub is onlin
 | Problem (binary), Problem, Error Codes | hub safety block, with [fault names](#fault-names) |
 | Water Fill Mode | water fill mode flag |
 
-A missing or malformed field shows as unknown. The hub's Wi-Fi network name, IP address and MAC address are never exposed.
+A missing or malformed field shows as unknown. That includes the Problem binary sensor: it says "no problem" only when the bed reported on safety. Some entities become unavailable instead:
+
+- **Sensor 1/2 On Bed, Heart Rate, Breath Rate and Status**, while the bed sends no status text for that topper sensor.
+- **Left / Right Bed Temperature and Thermal State**, while that side is missing from the bed's measured temperatures.
+
+The hub's Wi-Fi network name, IP address and MAC address are never exposed.
 
 ### Fault names
 
@@ -206,7 +211,7 @@ The Error Codes and Problem sensors and the Problem binary sensor turn known hub
       custom_components.orion_sleep: debug
   ```
 
-- **Diagnostics**: **Settings > Devices & Services > Orion Sleep > three-dot menu > Download diagnostics**. API keys, user and session ids, names, serial numbers, IP and MAC addresses are redacted.
+- **Diagnostics**: **Settings > Devices & Services > Orion Sleep > three-dot menu > Download diagnostics**. API keys, user, device and session ids, names, serial numbers, IP and MAC addresses and the time zone of the Orion account are redacted. Home Assistant adds its own system details to the file, including its time zone.
 
 ## Command-line check
 
@@ -225,6 +230,17 @@ Each run makes five requests plus one per bed, out of your 120 a minute.
 - Live data is polled (30 s by default), not pushed.
 - Temperature offsets use a built-in table; the app's per-bed table is not in the official API, so offsets may differ slightly from the app.
 - Thermal relief, timeline events, session ratings, zone split/swap, one-night schedule overrides and acting on Orion Intelligence suggestions are in the official API but not in the integration yet.
+
+## Specs
+
+- [`openspec/specs/`](openspec/specs/) says what the integration does today, one
+  `<area>/spec.md` per area.
+- A PR that changes behaviour adds `openspec/changes/<name>/` (a proposal, the
+  spec changes and a task list) and archives it with the pinned OpenSpec before
+  merging. CI's `specs` job checks this.
+- `scripts/check-specs.sh` runs the same check locally. It needs Node 22.20.0 or
+  later and installs OpenSpec into `bin/`.
+- CI, docs and dependency changes need no spec.
 
 ## License
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- The Problem binary sensor is unknown, not "no problem", when the bed reports
+  nothing about safety. An automation on Problem can now see `unknown`.
+- Redact more fields in the diagnostics download.
+- Specs of what the integration does today are in `openspec/specs/`, and CI
+  checks them. Nothing changes in how the integration works.
+- The command-line check `orion_info.py` has a spec and tests.
+- The command-line check follows no redirects. One ends in an error that names
+  the status.
+- The command-line check prints `***` where an answer repeats the API key, and a
+  usage error doesn't repeat what was typed.
+- The command-line check ends in one error line, not a traceback, when the
+  connection drops, the answer isn't HTTP, or the key or key file can't be used.
+
 ## 2.0.0
 
 The integration now uses Orion's official, documented API at

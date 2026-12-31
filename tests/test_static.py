@@ -165,6 +165,14 @@ def test_config_flow_strings():
     }
 
 
+@pytest.mark.parametrize("flow", ["config", "options"])
+def test_key_errors_have_their_own_message(flow):
+    errors = _load(STRINGS)[flow]["error"]
+    messages = [errors[name].strip() for name in sorted(KEY_ERRORS)]
+    assert all(messages)
+    assert len(set(messages)) == len(KEY_ERRORS)
+
+
 def test_no_otp_strings():
     text = STRINGS.read_text(encoding="utf-8").lower()
     for word in ("verification code", "phone", "\"verify\"", "insights_days"):
@@ -190,8 +198,8 @@ def _to_redact_literal() -> set[str]:
     raise AssertionError("TO_REDACT not found in diagnostics.py")
 
 
-# The 2.0.0 redaction set (plan part 7, REQ-028): API keys, leftover 1.x
-# token fields, account and device identifiers, and status.network PII.
+# API keys, leftover 1.x token fields, account, device and record identifiers,
+# the paging cursor, status.network PII and the time zone.
 EXPECTED_TO_REDACT = {
     "api_key",
     "partner_api_key",
@@ -204,9 +212,18 @@ EXPECTED_TO_REDACT = {
     "email",
     "phone",
     "user_id",
+    "anonymousUserId",
+    "device_id",
     "id",
     "session_id",
+    "session_ids",
     "decision_id",
+    "change_id",
+    "change_ids",
+    "event_id",
+    "event_ids",
+    "workflow_id",
+    "next",
     "serial_number",
     "name",
     "first_name",
@@ -214,6 +231,7 @@ EXPECTED_TO_REDACT = {
     "return_device_id",
     "ip",
     "mac",
+    "timezone",
 }
 
 

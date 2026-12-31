@@ -206,8 +206,8 @@ def test_no_safety_block(hh, frame):
     assert health.error_descriptions is None
     assert hh.problem_attributes(health) is None
     assert hh.error_codes_attributes(health) is None
-    # device_problem: unchanged from today (False when no safety dict).
-    assert hh.device_problem_is_on(frame) is False
+    # No word on safety is not an all-clear.
+    assert hh.device_problem_is_on(frame) is None
     assert hh.device_problem_attributes(frame) is None
 
 
@@ -359,7 +359,7 @@ def test_status_not_a_dict(hh, frame):
     assert health.problem_text is None
     # Top-level fields still parse.
     assert health.led_brightness == 0
-    assert hh.device_problem_is_on(frame) is False
+    assert hh.device_problem_is_on(frame) is None
 
 
 def test_numbers_pass_through_unclamped(hh, frame):
@@ -413,20 +413,39 @@ def test_health_is_frozen(hh, frame):
         health.sensor1.problem = True
 
 
-# --- device_problem rule (unchanged from the original entity) -------------
+# --- device_problem rule ---------------------------------------------------
 
 
-def test_device_problem_rule_unchanged(hh, frame):
+@pytest.mark.parametrize("safety", [None, "broken", ["A"]])
+def test_unusable_safety_block(hh, frame, safety):
+    frame["status"]["safety"] = safety
+    health = hh.parse_hub_health(frame)
+    assert health.problem_text is None
+    assert health.error_codes_text is None
+    assert hh.device_problem_is_on(frame) is None
+    assert hh.device_problem_attributes(frame) is None
+
+
+def test_empty_safety_block(hh, frame):
+    frame["status"]["safety"] = {}
+    health = hh.parse_hub_health(frame)
+    assert health.problem_text is None
+    assert health.error_codes_text is None
+    assert hh.device_problem_is_on(frame) is False
+    assert hh.device_problem_attributes(frame) is None
+
+
+def test_device_problem_rule(hh, frame):
     # 1. No payload.
     assert hh.device_problem_is_on(None) is None
     assert hh.device_problem_is_on({}) is None
-    # 2. No safety dict.
+    # 2. No usable safety block.
     del frame["status"]["safety"]
-    assert hh.device_problem_is_on(frame) is False
+    assert hh.device_problem_is_on(frame) is None
     frame["status"]["safety"] = "broken"
-    assert hh.device_problem_is_on(frame) is False
+    assert hh.device_problem_is_on(frame) is None
     del frame["status"]
-    assert hh.device_problem_is_on(frame) is False
+    assert hh.device_problem_is_on(frame) is None
     # 3. Truthy error.
     frame["status"] = {"safety": {"error": True}}
     assert hh.device_problem_is_on(frame) is True

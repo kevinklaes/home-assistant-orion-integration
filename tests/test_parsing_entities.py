@@ -38,7 +38,7 @@ DAY = {
 
 @pytest.mark.parametrize(
     ("score", "label"),
-    [(95, "Excellent"), (90, "Excellent"), (84, "Good"), (60, "Fair"), (59, "Poor"), (None, None), ("84", None), (True, None)],
+    [(95, "Excellent"), (90, "Excellent"), (84, "Good"), (80, "Good"), (79, "Fair"), (60, "Fair"), (59, "Poor"), (None, None), ("84", None), (True, None)],
 )
 def test_score_quality(parsing, score, label):
     assert parsing.score_quality(score) == label

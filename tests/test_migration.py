@@ -150,6 +150,8 @@ def test_email_unique_id_kept(migration):
 
 def test_raw_key_unique_id_dropped(migration):
     assert migration.migrate_v1_unique_id("os_live_x", {"api_key": "os_live_x"}) is None
+    # The prefix alone is enough, without a stored key to compare with.
+    assert migration.migrate_v1_unique_id("os_live_x", {}) is None
 
 
 def test_unique_id_equal_to_stored_key_dropped(migration):

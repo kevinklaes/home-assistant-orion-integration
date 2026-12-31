@@ -30,3 +30,6 @@ __pycache__/
 .gc/
 plans/
 worktrees/
+
+# OpenSpec, installed by scripts/check-specs.sh
+bin/

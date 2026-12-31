@@ -94,6 +94,18 @@ def test_official_sample_setpoints_and_measured(parsing):
     assert parsing.all_zones_on(live) is True
 
 
+@pytest.mark.parametrize("live", [None, {}, {"zones": None}])
+def test_no_live_answer_gives_no_zone_values(parsing, live):
+    assert parsing.zone_setpoints(live) == {}
+    assert parsing.zone_measured(live) == {}
+    # A zone whose temperatures are not numbers is still a zone, without values.
+    unreadable = state()
+    unreadable["zones"][0]["temp"] = "19"
+    unreadable["status"]["zones"][0]["temp"] = "26.8"
+    assert parsing.zone_setpoints(unreadable)["zone_a"]["temp"] is None
+    assert parsing.zone_measured(unreadable)["zone_a"]["temp"] is None
+
+
 def test_thermal_relief_and_thermal_state_kept(parsing, frame):
     live = state()
     live["zones"][0]["thermal_relief"] = {"type": "cool", "end_time": 1765000000000}
