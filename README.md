@@ -161,7 +161,7 @@ Created only when the bed's live state contains the field while the hub is onlin
 
 | Entity | Field |
 |---|---|
-| Sensor 1/2 Heart Rate, Breath Rate, Status, Firmware; Sensor 1/2 On Bed, Sensor 1/2 Problem | topper sensor readings. `0` and `255` heart/breath rates mean "no reading" and show as unknown. |
+| Sensor 1/2 Heart Rate, Breath Rate, Status, Firmware; Sensor 1/2 On Bed, Sensor 1/2 Problem | topper sensor readings. Lying on your back, sensor 1 is on your left and sensor 2 on your right. `0` and `255` heart/breath rates mean "no reading" and show as unknown. |
 | Left / Right Thermal State | per-zone thermal state |
 | Wi-Fi Signal | hub signal strength (dBm) |
 | Last Restart | worked out from the hub's uptime; unknown after a Home Assistant restart until the hub reports in |

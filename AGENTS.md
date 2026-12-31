@@ -318,7 +318,7 @@ is_in_water_fill_mode  bool (top level)
 
 - `status.zones[].thermal_state` is `"standby"`, or says that the zone is heating or cooling.
 - `sensors.sensor*.status_text` seen as `"left_bed"` (empty bed, HR = BR = 0) and `"normal"` (occupied). HR = BR = 255 is a "no reading yet" value in the first seconds after someone sits down. The topper takes ~30 s–1 min to decide someone sat down or left.
-- Entities of the topper sensors are named per sensor, not per side.
+- Lying on your back, `sensor1` is on your left (the side of `zone_a`) and `sensor2` on your right (`zone_b`). The entities are named per sensor, not per side.
 - `status.safety.error_codes` is empty when nothing is wrong.
 - `status.network.uptime` is treated as **seconds since boot**.
 - `status.firmware_update.*_at` is passed through raw. For example, `current_step` is `complete` and `result` is `success`; `water_fill` is `unknown` and `is_in_water_fill_mode` is `false`.
@@ -331,7 +331,7 @@ is_in_water_fill_mode  bool (top level)
 
 ### Topper sensor readings
 
-A heart or breath rate of 0 or 255 means no reading.
+`sensor1` is the left side and `sensor2` the right, lying on your back. A heart or breath rate of 0 or 255 means no reading.
 
 ### Hub fault identifiers
 
