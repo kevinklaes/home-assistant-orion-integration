@@ -1,6 +1,3 @@
-# Fault identifiers, names and advice adapted from Ember & Tide (https://github.com/Ncbudd/ember-tide).
-# Licensed under the PolyForm Noncommercial License 1.0.0: https://polyformproject.org/licenses/noncommercial/1.0.0
-# Required Notice: Copyright (c) 2026 Ncbudd (https://github.com/Ncbudd/ember-tide)
 """Plain-language names and advice for the hub's safety codes.
 
 The identifiers come from the hub firmware's *local* protocol. It is not
@@ -15,88 +12,108 @@ from __future__ import annotations
 
 from typing import Any
 
-# Hub identifier -> generic key.
-FAULT_CODES: dict[str, str] = {
-    "PUMP_OFF_TEC_ON": "water_flow",
-    "FAN_OFF_TEC_ON": "fan_stopped",
-    "PUMP_CURRENT": "pump",
-    "FAN_RPM_OUT_OF_RANGE": "fan_speed",
-    "NTC_MIN_TEMP_CUTOFF": "pad_cold_limit",
-    "NTC_MAX_TEMP_CUTOFF": "pad_hot_limit",
-    "CB_MAX_TEMP_CUTOFF": "hub_hot",
-    "ANGLE_Z_OUT_OF_RANGE": "not_level",
-    "NO_IB_VERSION": "panel_link",
-    "IB_COMM_NOT_OK": "panel_link",
-    "FLASH_NOT_OK": "memory",
-    "ACCEL_NOT_OK": "tilt_sensor",
-    "ADC_NOT_OK": "temp_readings",
-    "AMBIENT_SENSOR_NOT_OK": "room_sensor",
-    "MANUAL_ERROR_COMMAND": "manual_error",
-    "PTC_FAULT_DETECTED": "power",
-}
-
-# Zone fault identifier -> the hub's own side word (not mapped to zone_a/zone_b).
-ZONE_FAULTS: dict[str, str] = {
-    "RTEC_FAULT_DETECTED": "right",
-    "LTEC_FAULT_DETECTED": "left",
-}
-ZONE_FAULT_KEY = "zone_fault"
-
-# Generic key -> (name, advice).
+# Hub identifier -> (name, advice). "Left" and "right" are the hub's own sides,
+# not mapped to zone_a/zone_b.
 FAULTS: dict[str, tuple[str, str]] = {
-    "water_flow": ("Water isn't flowing", "Check the water level and that the hoses aren't kinked."),
-    "pump": ("Water pump is straining", "Check the water level and that the hoses aren't kinked."),
-    "fan_stopped": ("Fan isn't running", "Check the hub's vents aren't blocked."),
-    "fan_speed": ("Fan speed out of range", "Check the hub's vents aren't blocked."),
-    "pad_cold_limit": (
-        "Pad reached its low limit",
-        "It protects itself and should carry on by itself. If it keeps happening, restart the hub.",
+    "PUMP_OFF_TEC_ON": (
+        "Heating/cooling on without the pump",
+        "Switch the bed off, so that it doesn't heat or cool while the water stands "
+        "still. Then look at the water and the hoses.",
     ),
-    "pad_hot_limit": (
-        "Pad reached its high limit",
-        "It cooled itself down. If it doesn't carry on, restart the hub.",
+    "FAN_OFF_TEC_ON": (
+        "Heating/cooling on without the fan",
+        "Switch the bed off and clear anything that covers the hub's vents before you "
+        "use it again.",
     ),
-    "hub_hot": ("Hub is running hot", "Check the vents are clear and there's some space around the hub."),
-    "not_level": ("Hub isn't level", "Check the hub is upright and on a flat surface."),
-    "panel_link": ("Light panel isn't answering", "Restarting the hub may clear it."),
-    "memory": ("Hub memory check failed", "Restart the hub. If it comes back, contact the maker."),
-    "tilt_sensor": ("Tilt sensor isn't answering", "Restarting the hub may clear it."),
-    "temp_readings": ("Temperature readings look unreliable", "Restarting the hub may clear it."),
-    "room_sensor": (
-        "Room sensor isn't answering",
-        "Room humidity may be missing. Restarting the hub may clear it.",
+    "PUMP_CURRENT": (
+        "Unexpected pump current",
+        "Top up the water if it is low and straighten any bent hose. Ask Orion for help "
+        "if the pump keeps reporting this.",
     ),
-    "manual_error": ("Hub was put in an error state", "Restart the hub to clear it."),
-    "power": (
-        "Power protection reported a fault",
-        "Switch the bed off and on at the wall. If it comes back, contact the maker.",
+    "FAN_RPM_OUT_OF_RANGE": (
+        "Fan too fast or too slow",
+        "Take bedding and dust away from the vents, then restart the hub.",
     ),
-    "zone_fault": ("Heating and cooling fault", "Restart the hub. If it comes back, contact the maker."),
+    "NTC_MIN_TEMP_CUTOFF": (
+        "Low temperature cut-off",
+        "Leave the bed alone for a while, then restart the hub. Contact Orion if this "
+        "happens repeatedly.",
+    ),
+    "NTC_MAX_TEMP_CUTOFF": (
+        "High temperature cut-off",
+        "Switch the bed off and let it cool down. Look at the water before the next use, "
+        "and contact Orion if it happens again.",
+    ),
+    "CB_MAX_TEMP_CUTOFF": (
+        "Control board too hot",
+        "Switch the bed off until the hub has cooled down. Bedding or furniture against "
+        "the vents keeps the heat in.",
+    ),
+    "ANGLE_Z_OUT_OF_RANGE": (
+        "Hub is tilted",
+        "Move the hub to a level spot where it doesn't lean to any side.",
+    ),
+    "NO_IB_VERSION": (
+        "Panel board version unreadable",
+        "Restart the hub, and contact Orion if the version still can't be read.",
+    ),
+    "IB_COMM_NOT_OK": (
+        "No contact with the panel board",
+        "Restart the hub, and contact Orion if its two boards still don't talk to each other.",
+    ),
+    "FLASH_NOT_OK": (
+        "Flash storage fault",
+        "Restart the hub once. If the storage fault stays, only Orion can help.",
+    ),
+    "ACCEL_NOT_OK": (
+        "Tilt sensor fault",
+        "Restart the hub, and contact Orion if the tilt sensor still reports a fault.",
+    ),
+    "ADC_NOT_OK": (
+        "Temperature converter fault",
+        "Don't rely on the temperatures shown. Switch the bed off and restart the hub; "
+        "if the code stays, leave the bed off and contact Orion.",
+    ),
+    "AMBIENT_SENSOR_NOT_OK": (
+        "Room sensor fault",
+        "Restart the hub, and contact Orion if the room sensor still reports a fault.",
+    ),
+    "MANUAL_ERROR_COMMAND": (
+        "Error raised by a command",
+        "A command told the hub to report an error, so nothing needs to be broken. A "
+        "restart ends it.",
+    ),
+    "PTC_FAULT_DETECTED": (
+        "PTC protection fault",
+        "Switch the bed off, pull the hub's plug and ask Orion before you use it again.",
+    ),
+    "RTEC_FAULT_DETECTED": (
+        "Right heating/cooling module faulty",
+        "Switch the bed off and restart the hub. If the fault is still there, tell Orion "
+        "that it is the right module.",
+    ),
+    "LTEC_FAULT_DETECTED": (
+        "Left heating/cooling module faulty",
+        "Switch the bed off and restart the hub. If the fault is still there, tell Orion "
+        "that it is the left module.",
+    ),
 }
-UNKNOWN_FAULT: tuple[str, str] = (
-    "The hub reported a problem",
-    "Restart the hub. If it comes back, contact the maker.",
+UNKNOWN_FAULT_ADVICE = (
+    "This integration doesn't know this code. Restart the hub, and give the code to "
+    "Orion if it shows up again."
 )
 
 MAX_TEXT_LENGTH = 255
 
 
 def describe(code: Any) -> tuple[str, str] | None:
-    """``(name, advice)`` for a hub identifier or generic key; ``None`` otherwise.
+    """``(name, advice)`` for a hub identifier; ``None`` for anything else.
 
     Matching ignores letter case and surrounding whitespace.
     """
     if not isinstance(code, str):
         return None
-    text = code.strip()
-    if not text:
-        return None
-    upper, lower = text.upper(), text.lower()
-    if upper in ZONE_FAULTS:
-        name, advice = FAULTS[ZONE_FAULT_KEY]
-        return f"{name} ({ZONE_FAULTS[upper]} side)", advice
-    key = FAULT_CODES.get(upper, lower)
-    return FAULTS.get(key)
+    return FAULTS.get(code.strip().upper())
 
 
 def fault_names(codes: Any) -> list[str] | None:
@@ -111,13 +128,13 @@ def fault_names(codes: Any) -> list[str] | None:
 
 
 def fault_advice(codes: Any) -> list[str] | None:
-    """One piece of advice per code, in order; unknown codes get the generic advice."""
+    """One piece of advice per code, in order; unknown codes get the general advice."""
     if not isinstance(codes, list):
         return None
     advice = []
     for code in codes:
         found = describe(code)
-        advice.append(found[1] if found else UNKNOWN_FAULT[1])
+        advice.append(found[1] if found else UNKNOWN_FAULT_ADVICE)
     return advice
 
 

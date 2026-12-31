@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the specs in openspec/. The `specs` job in .github/workflows/ci.yml
-# runs the same checks in CI; see "Specs" in the README.
+# runs the same checks in CI; see "Specs" in CONTRIBUTING.md.
 # Needs Node 22.20.0 or later; OpenSpec is installed into bin/ (gitignored).
 set -euo pipefail
 cd "$(dirname "$0")/.."

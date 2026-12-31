@@ -145,16 +145,16 @@ attributes.
 
 ### Requirement: Known fault codes get a name and advice
 
-A known fault code SHALL be shown with a plain name and a piece of advice, whatever its letter case.
-An unknown code SHALL be shown as sent, with general advice. Problem SHALL show the name of the
-first known code. Error Codes SHALL show the codes as sent.
+A known fault code SHALL be shown with a plain name and a piece of advice, whatever its letter case
+or surrounding spaces. An unknown code SHALL be shown as sent, with general advice. Problem SHALL
+show the name of the first known code. Error Codes SHALL show the codes as sent.
 
 #### Scenario: Known code
 
 - **GIVEN** a hub that reports `PUMP_OFF_TEC_ON`
 - **WHEN** the problem entities are read
-- **THEN** Error Codes is `PUMP_OFF_TEC_ON`, Problem is `Water isn't flowing`, and the advice is in
-  the attributes
+- **THEN** Error Codes is `PUMP_OFF_TEC_ON`, Problem is `Heating/cooling on without the pump`, and
+  the advice is in the attributes
 
 #### Scenario: Other letter case
 
@@ -162,11 +162,17 @@ first known code. Error Codes SHALL show the codes as sent.
 - **WHEN** the problem entities are read
 - **THEN** Error Codes shows it as sent, with the same name and advice
 
+#### Scenario: Surrounding spaces
+
+- **GIVEN** a hub that reports `PUMP_OFF_TEC_ON` in small letters, with a space before and after it
+- **WHEN** the problem entities are read
+- **THEN** Error Codes shows it as sent, with the same name and advice
+
 #### Scenario: Fault on one side
 
 - **GIVEN** a hub that reports `LTEC_FAULT_DETECTED`
 - **WHEN** Problem is read
-- **THEN** it names a heating and cooling fault on the left
+- **THEN** it is `Left heating/cooling module faulty`
 
 #### Scenario: Unknown code
 
@@ -184,7 +190,7 @@ first known code. Error Codes SHALL show the codes as sent.
 
 - **GIVEN** a hub that reports `E42` and then `ADC_NOT_OK`
 - **WHEN** the problem entities are read
-- **THEN** the names are `E42` and `Temperature readings look unreliable`, and Problem is the second
+- **THEN** the names are `E42` and `Temperature converter fault`, and Problem is the second
 
 ### Requirement: Last Restart
 

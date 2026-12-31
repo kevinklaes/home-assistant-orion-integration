@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Orion Sleep API key",
-        "description": "Create a personal API key at https://docs.orionsleep.com/api-keys and paste it here. Keys start with `os_`.",
+        "description": "Create a personal API key at {api_keys_url} and paste it here. Keys start with `os_`.",
         "data": {
           "api_key": "API key"
         },
@@ -13,7 +13,7 @@
       },
       "reauth_confirm": {
         "title": "New Orion Sleep API key needed",
-        "description": "Orion's official API uses API keys only: sign-in codes and earlier keys no longer work, or this key was revoked. Create a personal API key at https://docs.orionsleep.com/api-keys and paste it here. Keys start with `os_`.",
+        "description": "Orion's official API uses API keys only: sign-in codes and earlier keys no longer work, or this key was revoked. Create a personal API key at {api_keys_url} and paste it here. Keys start with `os_`.",
         "data": {
           "api_key": "API key"
         }
@@ -53,7 +53,7 @@
       },
       "partner_api_key": {
         "title": "Partner API key",
-        "description": "Paste the partner's own personal API key, created at https://docs.orionsleep.com/api-keys while signed in as the partner. Keys start with `os_`. A key cannot read another person's insights.",
+        "description": "Paste the partner's own personal API key, created at {api_keys_url} while signed in as the partner. Keys start with `os_`. A key cannot read another person's insights.",
         "data": {
           "api_key": "API key"
         }
@@ -80,11 +80,11 @@
   "issues": {
     "partner_api_key_required": {
       "title": "Orion Sleep partner needs an API key",
-      "description": "Orion's official API uses API keys only, so the partner account that signed in with a code no longer works. Create an API key for the partner at https://docs.orionsleep.com/api-keys (keys start with `os_`), then open the Orion Sleep integration options, choose \"Add or replace the partner's API key\" and paste it. Partner entities are not created until then."
+      "description": "Orion's official API uses API keys only, so the partner account that signed in with a code no longer works. Create an API key for the partner at {api_keys_url} (keys start with `os_`), then open the Orion Sleep integration options, choose \"Add or replace the partner's API key\" and paste it. Partner entities are not created until then."
     },
     "partner_api_key_invalid": {
       "title": "Orion Sleep partner API key was refused",
-      "description": "Orion refused the partner's API key; it may have been revoked. Create a new key for the partner at https://docs.orionsleep.com/api-keys, then open the Orion Sleep integration options, choose \"Add or replace the partner's API key\" and paste it. Your own side keeps working."
+      "description": "Orion refused the partner's API key; it may have been revoked. Create a new key for the partner at {api_keys_url}, then open the Orion Sleep integration options, choose \"Add or replace the partner's API key\" and paste it. Your own side keeps working."
     }
   },
   "entity": {

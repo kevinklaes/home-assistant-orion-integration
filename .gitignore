@@ -1,11 +1,11 @@
-# Gas Town polecat worktree scaffolding (injected per-session, not project files)
+# Local tool and session files, not part of the project
 /.claude/
 /.cursor/
 /.runtime/
 /CLAUDE.md
 /.local_version
 /last-touched
-# Embedded Dolt data plane — runtime state, never commit (corrupts on external writes)
+# Local database, never commit
 /embeddeddolt/
 
 # Python
@@ -15,18 +15,18 @@ __pycache__/
 .venv/
 .pytest_cache/
 
-# gascity beads (local runtime state)
+# Local task tracker
 .beads/*
 !.beads/identity.toml
 
-# Beads / Dolt files (added by bd init)
+# Local task tracker: database, key and lock files
 .dolt/
 *.db
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
 
-# Gas City (labdev)
+# Local working folders
 .gc/
 plans/
 worktrees/

@@ -22,6 +22,10 @@ DOMAIN = "orion_sleep"
 API_BASE_URL = "https://api.orionsleep.com"
 REQUEST_TIMEOUT_SECONDS = 30
 
+# Where a user makes an API key. Home Assistant's hassfest refuses web addresses
+# in translations, so the texts have the placeholder {api_keys_url} instead.
+API_KEYS_URL = "https://docs.orionsleep.com/api-keys"
+
 # Auth: personal API keys (they start with API_KEY_PREFIX, "os_"), sent as a
 # bearer token. CONF_AUTH_METHOD is always "api_key" from 2.0.0 on;
 # CONF_AUTH_VALUE keeps the 1.x account email/phone as a label.

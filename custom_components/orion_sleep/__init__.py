@@ -15,6 +15,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from . import migration, parsing
 from .api import OrionApiClient
 from .const import (
+    API_KEYS_URL,
     CONF_API_KEY,
     CONF_PARTNER_API_KEY,
     CONF_PARTNER_AUTH_METHOD,
@@ -116,6 +117,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             is_fixable=False,
             severity=ir.IssueSeverity.WARNING,
             translation_key=ISSUE_PARTNER_KEY_REQUIRED,
+            translation_placeholders={"api_keys_url": API_KEYS_URL},
         )
     else:
         ir.async_delete_issue(hass, DOMAIN, required_issue_id)

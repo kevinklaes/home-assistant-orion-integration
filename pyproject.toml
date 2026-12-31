@@ -1,6 +1,8 @@
 [project]
 name = "orion-sleep-tools"
-version = "0.1.0"
+version = "2.0.1"
+# This fork's own work only: NOTICE says what comes from the original project.
+license = "GPL-3.0-or-later"
 requires-python = ">=3.11"
 dependencies = [
     "requests>=2.34.2",

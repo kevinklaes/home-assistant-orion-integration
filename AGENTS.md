@@ -9,14 +9,22 @@ HACS-compatible Home Assistant custom integration for the **Orion Sleep** smart 
 ```
 home-assistant-orion-integration/
 ├── hacs.json                          # HACS repo metadata (homeassistant minimum 2024.11.0)
+├── .github/
+│   ├── FUNDING.yml                    # The sponsor button on GitHub
+│   └── workflows/                     # ci.yml: the maintainer's server; github.yml: build on GitHub; release.yml: GitHub release
 ├── README.md                          # User-facing install/usage docs
+├── CONTRIBUTING.md                    # Setup, checks, specs, how a pull request gets in
+├── SECURITY.md                        # Private reporting, supported version, scope
 ├── CHANGELOG.md                       # Release notes (2.0.0 breaking changes and migration)
-├── NOTICE                             # PolyForm NC Required Notice for faults.py
+├── LICENSE                            # GPL-3.0 text, for this fork's own work
+├── NOTICE                             # What is GPL-3.0-or-later, and what comes from the original project
 ├── openapi.json                       # Orion's official spec, unmodified apart from info.x-source
 ├── orion_info.py                      # CLI: prints an account through the official API (stdlib only)
 ├── openspec/                          # specs/<area>/spec.md: what the integration does today; changes/archive/: past changes
 ├── scripts/
-│   └── check-specs.sh                 # Checks openspec/, as CI's `specs` job does
+│   ├── changelog-section.sh           # Prints one version's section of CHANGELOG.md: the notes of its release
+│   ├── check-specs.sh                 # Checks openspec/, as CI's `specs` job does
+│   └── github-release.sh              # Makes the GitHub release of a version if there is none; release.yml runs it
 ├── pyproject.toml / uv.lock           # uv project; pytest is a dev dependency
 ├── tests/                             # pytest unit tests (pure Python, no Home Assistant)
 │   ├── conftest.py                    # Loads the standard-library modules by file path
@@ -31,12 +39,13 @@ home-assistant-orion-integration/
 │   ├── test_faults.py                 # Fault names/advice, Problem state, entity compositions
 │   ├── test_hub_health.py             # Hub-health parsing, safety text, attribute builders
 │   ├── test_orion_info.py             # orion_info.py through its real main(), with urlopen replaced or servers on 127.0.0.1
+│   ├── test_release_scripts.py        # The two release scripts, with a stand-in for gh
 │   ├── test_restart_tracker.py        # Last Restart derivation rules
-│   └── test_static.py                 # Translations, TO_REDACT, import hygiene, licence header, platform filters
+│   └── test_static.py                 # Translations, versions, TO_REDACT, import hygiene, platform filters
 ├── custom_components/
 │   └── orion_sleep/
 │       ├── __init__.py                # Setup, async_migrate_entry (v1 -> v2), Repairs issues, retired-entity cleanup
-│       ├── manifest.json              # HA integration manifest (2.0.0, no requirements)
+│       ├── manifest.json              # HA integration manifest (2.0.1, no requirements)
 │       ├── const.py                   # DOMAIN, base URL, config/option keys, intervals, issue ids
 │       ├── api.py                     # Thin aiohttp client: one method per used official operation
 │       ├── api_errors.py              # Error envelope classification; standard library only
@@ -44,7 +53,7 @@ home-assistant-orion-integration/
 │       ├── migration.py               # Key check, entry migration, retired/conditional entity tables; standard library only
 │       ├── coordinator.py             # DataUpdateCoordinator: live + slow cadences, back-off, write helpers, accessors
 │       ├── hub_health.py              # Hub-health parsing (HubHealth, RestartTracker); standard library only
-│       ├── faults.py                  # Fault names/advice adapted from Ember & Tide (PolyForm NC 1.0.0, see NOTICE); standard library only
+│       ├── faults.py                  # Table of fault names and advice, one row per hub identifier; standard library only
 │       ├── config_flow.py             # API-key flow (VERSION 2), reauth, options (intervals, zone_left, partner key)
 │       ├── entity.py                  # Base entity, DeviceInfo, offset helpers, entity_wanted() filter
 │       ├── climate.py                 # Bed temperature/power per zone
@@ -62,7 +71,7 @@ home-assistant-orion-integration/
 
 There is no `websocket.py` and no `button.py` any more.
 
-A change in behaviour changes its spec in `openspec/` in the same PR (see "Specs" in the README).
+A change in behaviour changes its spec in `openspec/` in the same PR (see "Specs" in `CONTRIBUTING.md`).
 
 ## Source-of-Truth Policy
 
@@ -269,7 +278,7 @@ uv sync --locked
 uv run pytest
 ```
 
-The suite is pure Python and never leaves the machine. It covers `api_errors.py` (status/code → kind, `Retry-After`), `migration.py` (key check, v1 → v2 data and `unique_id`, retired and conditional entities), `parsing.py` (live state, zone merges, status paths, away, intelligence, schedules and tonight's plan, insights, sessions, offsets and display formats), `hub_health.py`, `faults.py`, `diagnostics.py` (a whole download from invented data), `orion_info.py` (where the key comes from, output, errors), the spec-path checks (`test_spec_paths.py`: every request in `api.py` and every `/v1` literal in `orion_info.py` is in `openapi.json`; the old host, WebSocket and token endpoints appear nowhere) and static checks (`strings.json` == `translations/en.json`, translation keys present/absent, `TO_REDACT`, stdlib-only imports, the `faults.py` licence header, platforms using the conditional filter). CI runs it as the `Run unit tests` step, after the lint one-liner:
+The suite is pure Python and never leaves the machine. It covers `api_errors.py` (status/code → kind, `Retry-After`), `migration.py` (key check, v1 → v2 data and `unique_id`, retired and conditional entities), `parsing.py` (live state, zone merges, status paths, away, intelligence, schedules and tonight's plan, insights, sessions, offsets and display formats), `hub_health.py`, `faults.py`, `diagnostics.py` (a whole download from invented data), `orion_info.py` (where the key comes from, output, errors), the two release scripts (with a stand-in for `gh`), the spec-path checks (`test_spec_paths.py`: every request in `api.py` and every `/v1` literal in `orion_info.py` is in `openapi.json`; the old host, WebSocket and token endpoints appear nowhere) and static checks (`strings.json` == `translations/en.json`, one version in the manifest, `pyproject.toml`, `uv.lock` and the changelog, translation keys present/absent, `TO_REDACT`, stdlib-only imports, platforms using the conditional filter). CI runs it as the `Run unit tests` step, after the lint one-liner:
 
 ```bash
 python -c "import json; json.load(open('custom_components/orion_sleep/manifest.json')); json.load(open('hacs.json'))" && python -m py_compile custom_components/orion_sleep/*.py && python -c "import orion_info"
@@ -322,9 +331,9 @@ is_in_water_fill_mode  bool (top level)
 
 **Last Restart** comes from one `RestartTracker` per device, fed once per new live answer (never on paths that keep an old answer). Rules: offline or missing uptime changes nothing; the first value is stored; uptime going backwards stores a new time; a derived time more than 120 s from the stored one stores a new time; otherwise the stored time is kept. It is not restored across a Home Assistant restart.
 
-### Reference client comparison (not live-verified)
+### Topper sensor readings (not live-verified)
 
-A third-party Orion client (Ember & Tide, cloud driver at `c46accc`) was read for comparison. Only its fault tables are adapted here: `faults.py` holds its fault identifiers, names and advice (from `d86f68a`), which change the Error Codes, Problem and `device_problem` output, under the PolyForm Noncommercial License 1.0.0 with its Required Notice (see `NOTICE`). Nothing else from it is copied. It reads the old private API, not the official one; it also assumes `sensor1` is left and `sensor2` is right (unverified), and uses the same "heart/breath rate of 0 or 255 means no reading" rule.
+Which topper sensor (`sensor1` or `sensor2`) is on the left is unverified. A heart or breath rate of 0 or 255 means no reading.
 
 ### Hub fault identifiers (local protocol, not live-verified for the cloud API)
 
@@ -347,11 +356,11 @@ The hub firmware's local protocol names these faults. The meanings are our own o
 | `ADC_NOT_OK` | Analog-to-digital converter fault; temperature readings are unreliable. |
 | `AMBIENT_SENSOR_NOT_OK` | Room sensor fault. |
 | `MANUAL_ERROR_COMMAND` | An error raised on purpose by a command. |
-| `PTC_FAULT_DETECTED` | PTC protection fault; the reference project treats it as a power fault. |
+| `PTC_FAULT_DETECTED` | PTC protection fault. |
 | `RTEC_FAULT_DETECTED` | Right-side thermoelectric module fault. |
 | `LTEC_FAULT_DETECTED` | Left-side thermoelectric module fault. |
 
-**Fault names (`faults.py`).** `faults.py` maps these identifiers, and Ember & Tide's generic keys (`water_flow`, `zone_fault` and so on), to Ember & Tide's names and advice; matching ignores case and surrounding whitespace, and `RTEC`/`LTEC` name their side (the hub's own left/right, not mapped to `zone_a`/`zone_b`). The Error Codes sensor gains `names`/`advice` attributes (state unchanged), the Problem sensor's state is the first known name when a problem is reported, and `device_problem` gains `error_names`. Unknown codes are shown raw with generic advice. The names come from the hub's **local** protocol: it is **not verified** that the cloud's `status.safety.error_codes` uses the same identifiers (never seen non-empty). If the cloud sends something else, every entity falls back to the raw codes. **To confirm:** capture `python orion_info.py --raw` during a real fault and record the `status.safety` block here.
+**Fault names (`faults.py`).** `faults.FAULTS` is one table from these identifiers to a name and a piece of advice; any other code is unknown. Matching ignores case and surrounding whitespace, and `RTEC`/`LTEC` name their side (the hub's own left/right, not mapped to `zone_a`/`zone_b`). The Error Codes sensor gains `names`/`advice` attributes (state unchanged), the Problem sensor's state is the first known name when a problem is reported, and `device_problem` gains `error_names`. Unknown codes are shown raw with generic advice. The names come from the hub's **local** protocol: it is **not verified** that the cloud's `status.safety.error_codes` uses the same identifiers (never seen non-empty). If the cloud sends something else, every entity falls back to the raw codes. **To confirm:** capture `python orion_info.py --raw` during a real fault and record the `status.safety` block here.
 
 ## Known Issues
 

@@ -46,6 +46,7 @@ from .api import (
     OrionRateLimitError,
 )
 from .const import (
+    API_KEYS_URL,
     CONF_LIVE_SCAN_INTERVAL,
     CONF_SCAN_INTERVAL,
     DEFAULT_LIVE_SCAN_INTERVAL,
@@ -205,6 +206,7 @@ class OrionDataUpdateCoordinator(DataUpdateCoordinator[dict]):
             is_fixable=False,
             severity=ir.IssueSeverity.WARNING,
             translation_key=ISSUE_PARTNER_KEY_INVALID,
+            translation_placeholders={"api_keys_url": API_KEYS_URL},
         )
 
     def _partner_auth_ok(self) -> None:

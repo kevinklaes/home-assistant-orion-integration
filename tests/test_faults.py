@@ -5,14 +5,38 @@ Every input is hand-written. None of it comes from a real capture.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
-WATER_FLOW = (
-    "Water isn't flowing",
-    "Check the water level and that the hoses aren't kinked.",
-)
-TEMP_READINGS_NAME = "Temperature readings look unreliable"
-TEMP_READINGS_ADVICE = "Restarting the hub may clear it."
+from conftest import REPO_ROOT
+
+# The hub's identifiers, in the order of the table in the README.
+IDENTIFIERS = [
+    "PUMP_OFF_TEC_ON",
+    "FAN_OFF_TEC_ON",
+    "PUMP_CURRENT",
+    "FAN_RPM_OUT_OF_RANGE",
+    "NTC_MIN_TEMP_CUTOFF",
+    "NTC_MAX_TEMP_CUTOFF",
+    "CB_MAX_TEMP_CUTOFF",
+    "ANGLE_Z_OUT_OF_RANGE",
+    "NO_IB_VERSION",
+    "IB_COMM_NOT_OK",
+    "FLASH_NOT_OK",
+    "ACCEL_NOT_OK",
+    "ADC_NOT_OK",
+    "AMBIENT_SENSOR_NOT_OK",
+    "MANUAL_ERROR_COMMAND",
+    "PTC_FAULT_DETECTED",
+    "RTEC_FAULT_DETECTED",
+    "LTEC_FAULT_DETECTED",
+]
+
+# Written out, because the hub-health spec names them.
+PUMP_OFF_NAME = "Heating/cooling on without the pump"
+ADC_NAME = "Temperature converter fault"
+LEFT_MODULE_NAME = "Left heating/cooling module faulty"
 
 
 def _frame_with_safety(frame, safety):
@@ -47,64 +71,66 @@ def _entities(hh, faults, frame):
 # ---------------------------------------------------------------------------
 
 
-def test_describe_known_hub_identifier(faults):
-    assert faults.describe("PUMP_OFF_TEC_ON") == WATER_FLOW
+def test_table_holds_exactly_the_hub_identifiers(faults):
+    assert list(faults.FAULTS) == IDENTIFIERS
 
 
-def test_describe_known_generic_key(faults):
-    assert faults.describe("water_flow") == WATER_FLOW
+@pytest.mark.parametrize("code", IDENTIFIERS)
+def test_every_identifier_has_a_name_and_advice(faults, code):
+    name, advice = faults.describe(code)
+    assert (name, advice) == faults.FAULTS[code]
+    for text in (name, advice):
+        assert text.strip()
+        assert len(text) <= faults.MAX_TEXT_LENGTH
+
+
+def test_names_differ(faults):
+    names = [name for name, _ in faults.FAULTS.values()]
+    assert len(set(names)) == len(names)
+
+
+def test_general_advice_is_usable(faults):
+    assert faults.UNKNOWN_FAULT_ADVICE.strip()
+    assert len(faults.UNKNOWN_FAULT_ADVICE) <= faults.MAX_TEXT_LENGTH
 
 
 @pytest.mark.parametrize(
     "code",
-    ["pump_off_tec_on", "Pump_Off_Tec_On", "Water_Flow", "WATER_FLOW", "  PUMP_OFF_TEC_ON "],
+    ["pump_off_tec_on", "Pump_Off_Tec_On", "  PUMP_OFF_TEC_ON ", " pump_off_tec_on "],
 )
 def test_describe_ignores_case_and_whitespace(faults, code):
-    assert faults.describe(code) == WATER_FLOW
+    assert faults.describe(code) == faults.FAULTS["PUMP_OFF_TEC_ON"]
 
 
 @pytest.mark.parametrize(
-    ("code", "side"),
+    ("code", "side", "other"),
     [
-        ("RTEC_FAULT_DETECTED", "right"),
-        ("LTEC_FAULT_DETECTED", "left"),
-        ("ltec_fault_detected", "left"),
+        ("RTEC_FAULT_DETECTED", "right", "left"),
+        ("LTEC_FAULT_DETECTED", "left", "right"),
+        ("ltec_fault_detected", "left", "right"),
     ],
 )
-def test_describe_zone_fault_names_its_side(faults, code, side):
-    name, advice = faults.describe(code)
-    assert "Heating and cooling fault" in name
-    assert side in name
-    assert advice == faults.FAULTS["zone_fault"][1]
-
-
-def test_describe_generic_zone_fault_has_no_side(faults):
-    assert faults.describe("zone_fault") == faults.FAULTS["zone_fault"]
+def test_describe_module_fault_names_its_side(faults, code, side, other):
+    for text in faults.describe(code):
+        assert side in text.lower()
+        assert other not in text.lower()
 
 
 @pytest.mark.parametrize(
     "code",
-    ["E42", "", "   ", None, 17, 3.5, True, [], {}, "right"],
+    ["E42", "made_up_code", "", "   ", None, 17, 3.5, True, [], {}, "right"],
     ids=repr,
 )
 def test_describe_unknown_or_bad_input(faults, code):
     assert faults.describe(code) is None
 
 
-def test_every_identifier_and_key_resolves(faults):
-    for code, key in faults.FAULT_CODES.items():
-        assert faults.describe(code) == faults.FAULTS[key]
-    for key, entry in faults.FAULTS.items():
-        assert faults.describe(key) == entry
-    for code in faults.ZONE_FAULTS:
-        assert faults.describe(code) is not None
-
-
-def test_names_fit_the_state_limit(faults):
-    for name, _ in faults.FAULTS.values():
-        assert len(name) <= faults.MAX_TEXT_LENGTH
-    for code in faults.ZONE_FAULTS:
-        assert len(faults.describe(code)[0]) <= faults.MAX_TEXT_LENGTH
+def test_readme_table_equals_the_faults(faults):
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    section = re.search(r"^### Fault names$(.*?)(?=^#{1,3} )", readme, re.M | re.S).group(1)
+    rows = re.findall(r"^\| `([^`]+)` \| (.+?) \| (.+?) \|$", section, re.M)
+    assert rows == [(code, name, advice) for code, (name, advice) in faults.FAULTS.items()]
+    assert f'"{faults.UNKNOWN_FAULT_ADVICE}"' in section
 
 
 # ---------------------------------------------------------------------------
@@ -114,13 +140,13 @@ def test_names_fit_the_state_limit(faults):
 
 def test_names_and_advice_mixed(faults):
     codes = ["E42", "ADC_NOT_OK"]
-    assert faults.fault_names(codes) == ["E42", TEMP_READINGS_NAME]
-    assert faults.fault_advice(codes) == [faults.UNKNOWN_FAULT[1], TEMP_READINGS_ADVICE]
+    assert faults.fault_names(codes) == ["E42", ADC_NAME]
+    assert faults.fault_advice(codes) == [faults.UNKNOWN_FAULT_ADVICE, faults.FAULTS["ADC_NOT_OK"][1]]
 
 
 def test_names_numeric_code_stays_raw(faults):
     assert faults.fault_names([17]) == ["17"]
-    assert faults.fault_advice([17]) == [faults.UNKNOWN_FAULT[1]]
+    assert faults.fault_advice([17]) == [faults.UNKNOWN_FAULT_ADVICE]
 
 
 def test_names_empty_list(faults):
@@ -152,7 +178,7 @@ def test_with_fault_names_not_a_list_returns_attrs(faults):
 
 
 def test_problem_state_cut_to_limit(faults, monkeypatch):
-    monkeypatch.setitem(faults.FAULTS, "water_flow", ("N" * 400, "advice"))
+    monkeypatch.setitem(faults.FAULTS, "PUMP_OFF_TEC_ON", ("N" * 400, "advice"))
     state = faults.problem_state("whatever", ["PUMP_OFF_TEC_ON"])
     assert state == "N" * faults.MAX_TEXT_LENGTH
 
@@ -170,7 +196,7 @@ def test_with_error_names_adds_names(faults):
     assert result == {
         "error_codes": ["E42", "PUMP_OFF_TEC_ON"],
         "error_descriptions": ["x"],
-        "error_names": ["E42", WATER_FLOW[0]],
+        "error_names": ["E42", PUMP_OFF_NAME],
     }
     assert "error_names" not in attrs
 
@@ -198,39 +224,46 @@ def test_row_known_hub_identifier(hh, faults, frame):
     assert out["error_codes_attrs"] == {
         "codes": ["PUMP_OFF_TEC_ON"],
         "descriptions": [],
-        "names": [WATER_FLOW[0]],
-        "advice": [WATER_FLOW[1]],
+        "names": [PUMP_OFF_NAME],
+        "advice": [faults.FAULTS["PUMP_OFF_TEC_ON"][1]],
     }
-    assert out["problem_attrs"]["names"] == [WATER_FLOW[0]]
-    assert out["problem_attrs"]["advice"] == [WATER_FLOW[1]]
-    assert out["problem_state"] == WATER_FLOW[0]
+    assert out["problem_attrs"]["names"] == [PUMP_OFF_NAME]
+    assert out["problem_attrs"]["advice"] == [faults.FAULTS["PUMP_OFF_TEC_ON"][1]]
+    assert out["problem_state"] == PUMP_OFF_NAME
     assert out["device_problem_on"] is True
-    assert out["device_problem_attrs"]["error_names"] == [WATER_FLOW[0]]
-
-
-def test_row_generic_key(hh, faults, frame):
-    _frame_with_safety(frame, {"error": True, "error_codes": ["water_flow"]})
-    out = _entities(hh, faults, frame)
-    assert out["error_codes_attrs"]["names"] == [WATER_FLOW[0]]
-    assert out["error_codes_attrs"]["advice"] == [WATER_FLOW[1]]
-    assert out["problem_state"] == WATER_FLOW[0]
+    assert out["device_problem_attrs"]["error_names"] == [PUMP_OFF_NAME]
 
 
 def test_row_mixed_case(hh, faults, frame):
     _frame_with_safety(frame, {"error": True, "error_codes": ["Pump_Off_Tec_On"]})
     out = _entities(hh, faults, frame)
     assert out["error_codes_state"] == "Pump_Off_Tec_On"
-    assert out["error_codes_attrs"]["names"] == [WATER_FLOW[0]]
-    assert out["error_codes_attrs"]["advice"] == [WATER_FLOW[1]]
+    assert out["error_codes_attrs"]["names"] == [PUMP_OFF_NAME]
+    assert out["error_codes_attrs"]["advice"] == [faults.FAULTS["PUMP_OFF_TEC_ON"][1]]
 
 
-def test_row_zone_fault(hh, faults, frame):
+def test_row_surrounding_spaces(hh, faults, frame):
+    _frame_with_safety(frame, {"error": True, "error_codes": [" pump_off_tec_on "]})
+    out = _entities(hh, faults, frame)
+    assert out["error_codes_state"] == " pump_off_tec_on "
+    assert out["error_codes_attrs"]["names"] == [PUMP_OFF_NAME]
+    assert out["error_codes_attrs"]["advice"] == [faults.FAULTS["PUMP_OFF_TEC_ON"][1]]
+    assert out["problem_state"] == PUMP_OFF_NAME
+
+
+def test_row_module_fault(hh, faults, frame):
     _frame_with_safety(frame, {"error": True, "error_codes": ["LTEC_FAULT_DETECTED"]})
     out = _entities(hh, faults, frame)
-    (name,) = out["error_codes_attrs"]["names"]
-    assert "Heating and cooling fault" in name and "left" in name
-    assert out["error_codes_attrs"]["advice"] == [faults.FAULTS["zone_fault"][1]]
-    assert out["problem_state"] == name
+    assert out["error_codes_attrs"]["names"] == [LEFT_MODULE_NAME]
+    assert out["error_codes_attrs"]["advice"] == [faults.FAULTS["LTEC_FAULT_DETECTED"][1]]
+    assert out["problem_state"] == LEFT_MODULE_NAME
+
+
+def test_row_numeric_code(hh, faults, frame):
+    _frame_with_safety(frame, {"error": True, "error_codes": [17]})
+    out = _entities(hh, faults, frame)
+    assert out["error_codes_attrs"]["names"] == ["17"]
+    assert out["error_codes_attrs"]["advice"] == [faults.UNKNOWN_FAULT_ADVICE]
 
 
 def test_row_unknown_with_description(hh, faults, frame):
@@ -239,7 +272,7 @@ def test_row_unknown_with_description(hh, faults, frame):
     )
     out = _entities(hh, faults, frame)
     assert out["error_codes_attrs"]["names"] == ["E42"]
-    assert out["error_codes_attrs"]["advice"] == [faults.UNKNOWN_FAULT[1]]
+    assert out["error_codes_attrs"]["advice"] == [faults.UNKNOWN_FAULT_ADVICE]
     assert out["problem_state"] == "Pump stalled"
 
 
@@ -254,9 +287,9 @@ def test_row_unknown_without_description(hh, faults, frame):
 def test_row_mixed_known_unknown_no_description(hh, faults, frame):
     _frame_with_safety(frame, {"error": True, "error_codes": ["E42", "ADC_NOT_OK"]})
     out = _entities(hh, faults, frame)
-    assert out["error_codes_attrs"]["names"] == ["E42", TEMP_READINGS_NAME]
-    assert out["problem_attrs"]["names"] == ["E42", TEMP_READINGS_NAME]
-    assert out["problem_state"] == TEMP_READINGS_NAME
+    assert out["error_codes_attrs"]["names"] == ["E42", ADC_NAME]
+    assert out["problem_attrs"]["names"] == ["E42", ADC_NAME]
+    assert out["problem_state"] == ADC_NAME
 
 
 def test_known_name_beats_description(hh, faults, frame):
@@ -265,7 +298,7 @@ def test_known_name_beats_description(hh, faults, frame):
         {"error": True, "error_codes": ["E42", "ADC_NOT_OK"], "error_descriptions": ["Pump stalled"]},
     )
     out = _entities(hh, faults, frame)
-    assert out["problem_state"] == TEMP_READINGS_NAME
+    assert out["problem_state"] == ADC_NAME
 
 
 def test_error_with_no_details(hh, faults, frame):

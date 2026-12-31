@@ -1,3 +1,5 @@
+# The shared workflows used here are in kevinklaes/shared-actions, a private repository, so these
+# jobs only run on the maintainer's own server.
 name: CI
 
 on:
@@ -22,7 +24,7 @@ jobs:
       test-command: pytest
 
   # Checks openspec/ and fails while a change is left unarchived.
-  # scripts/check-specs.sh runs the same checks locally; see "Specs" in the README.
+  # scripts/check-specs.sh runs the same checks locally; see "Specs" in CONTRIBUTING.md.
   specs:
     permissions:
       contents: read

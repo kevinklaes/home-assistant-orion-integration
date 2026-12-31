@@ -139,8 +139,8 @@ first known code. Error Codes SHALL show the codes as sent.
 
 - **GIVEN** a hub that reports `PUMP_OFF_TEC_ON`
 - **WHEN** the problem entities are read
-- **THEN** Error Codes is `PUMP_OFF_TEC_ON`, Problem is `Water isn't flowing`, and the advice is in
-  the attributes
+- **THEN** Error Codes is `PUMP_OFF_TEC_ON`, Problem is the name of that fault, and the advice is
+  in the attributes
 
 #### Scenario: Other letter case
 
@@ -152,7 +152,7 @@ first known code. Error Codes SHALL show the codes as sent.
 
 - **GIVEN** a hub that reports `LTEC_FAULT_DETECTED`
 - **WHEN** Problem is read
-- **THEN** it names a heating and cooling fault on the left
+- **THEN** it is the name of that fault, which says left
 
 #### Scenario: Unknown code
 
@@ -170,7 +170,7 @@ first known code. Error Codes SHALL show the codes as sent.
 
 - **GIVEN** a hub that reports `E42` and then `ADC_NOT_OK`
 - **WHEN** the problem entities are read
-- **THEN** the names are `E42` and `Temperature readings look unreliable`, and Problem is the second
+- **THEN** the names are `E42` and the name of the `ADC_NOT_OK` fault, and Problem is the second
 
 ### Requirement: Last Restart
 

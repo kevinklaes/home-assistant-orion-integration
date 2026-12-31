@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import json
+import re
+import tomllib
 
 import pytest
 
@@ -14,6 +16,7 @@ from conftest import (
     HUB_HEALTH_PATH,
     MIGRATION_PATH,
     PARSING_PATH,
+    REPO_ROOT,
 )
 
 STRINGS = COMPONENT_DIR / "strings.json"
@@ -84,6 +87,15 @@ KEY_ERRORS = {
 }
 
 
+# The forms and Repairs issues that say where to make an API key; the issues by
+# the name of their constant in const.py.
+KEY_FORMS = ("user", "reauth_confirm", "partner_api_key")
+KEY_ISSUES = {
+    "ISSUE_PARTNER_KEY_REQUIRED": "partner_api_key_required",
+    "ISSUE_PARTNER_KEY_INVALID": "partner_api_key_invalid",
+}
+
+
 def _load(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -137,7 +149,6 @@ def test_config_flow_strings():
     for step in ("user", "reauth_confirm"):
         assert set(config["step"][step]["data"]) == {"api_key"}
         description = config["step"][step]["description"]
-        assert "https://docs.orionsleep.com/api-keys" in description
         assert "os_" in description
     assert "API keys only" in config["step"]["reauth_confirm"]["description"]
     assert KEY_ERRORS <= set(config["error"])
@@ -163,6 +174,112 @@ def test_config_flow_strings():
         "partner_api_key_required",
         "partner_api_key_invalid",
     }
+
+
+def _texts(value):
+    """Every text inside a loaded JSON value."""
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _texts(item)
+    elif isinstance(value, str):
+        yield value
+
+
+@pytest.mark.parametrize("path", [STRINGS, EN], ids=["strings", "en"])
+def test_api_key_texts_use_the_placeholder(path):
+    """hassfest refuses a web address in a translation."""
+    strings = _load(path)
+    steps = {**strings["config"]["step"], **strings["options"]["step"]}
+    for step in KEY_FORMS:
+        assert steps[step]["description"].count("{api_keys_url}") == 1, step
+    for issue in KEY_ISSUES.values():
+        description = strings["issues"][issue]["description"]
+        assert description.count("{api_keys_url}") == 1, issue
+    texts = list(_texts(strings))
+    assert sum("{api_keys_url}" in text for text in texts) == 5
+    assert not [text for text in texts if "://" in text or "www." in text]
+
+
+def _calls(filename, method):
+    """Keyword arguments of every ``….method(…)`` call in a module."""
+    tree = ast.parse((COMPONENT_DIR / filename).read_text(encoding="utf-8"))
+    return [
+        {keyword.arg: keyword.value for keyword in node.keywords}
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == method
+    ]
+
+
+def _passes_api_keys_url(value) -> bool:
+    return isinstance(value, ast.Dict) and any(
+        isinstance(key, ast.Constant)
+        and key.value == "api_keys_url"
+        and isinstance(item, ast.Name)
+        and item.id == "API_KEYS_URL"
+        for key, item in zip(value.keys, value.values)
+    )
+
+
+def test_every_api_key_form_passes_the_address():
+    """Without the placeholder Home Assistant can't show the dialog's text."""
+    calls = [
+        call
+        for call in _calls("config_flow.py", "async_show_form")
+        if call["step_id"].value in KEY_FORMS
+    ]
+    assert sorted(call["step_id"].value for call in calls) == sorted(KEY_FORMS)
+    for call in calls:
+        assert _passes_api_keys_url(call.get("description_placeholders")), (
+            call["step_id"].value
+        )
+
+
+def test_every_partner_key_issue_passes_the_address():
+    calls = [
+        call
+        for path in sorted(COMPONENT_DIR.glob("*.py"))
+        for call in _calls(path.name, "async_create_issue")
+    ]
+    assert sorted(call["translation_key"].id for call in calls) == sorted(KEY_ISSUES)
+    for call in calls:
+        assert _passes_api_keys_url(call.get("translation_placeholders")), (
+            call["translation_key"].id
+        )
+
+
+def test_api_keys_url():
+    tree = ast.parse((COMPONENT_DIR / "const.py").read_text(encoding="utf-8"))
+    values = [
+        node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign) and node.targets[0].id == "API_KEYS_URL"
+    ]
+    assert values == ["https://docs.orionsleep.com/api-keys"]
+
+
+def test_manifest_key_order():
+    """hassfest wants domain and name first, then the rest by alphabet."""
+    keys = list(_load(COMPONENT_DIR / "manifest.json"))
+    assert keys[:2] == ["domain", "name"]
+    assert keys[2:] == sorted(keys[2:])
+
+
+def test_versions_agree():
+    """Manifest, pyproject.toml, uv.lock and the newest changelog section.
+
+    ``## Unreleased`` may stand above that section.
+    """
+    version = json.loads((COMPONENT_DIR / "manifest.json").read_text())["version"]
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]
+    lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text())["package"]
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    sections = re.findall(r"^## (\d\S*)", changelog, re.MULTILINE)
+
+    assert project["version"] == version
+    assert [p["version"] for p in lock if p["name"] == project["name"]] == [version]
+    assert sections[0] == version
 
 
 @pytest.mark.parametrize("flow", ["config", "options"])
@@ -274,26 +391,6 @@ def test_faults_imports_standard_library_only():
 )
 def test_new_modules_import_standard_library_only(path):
     _assert_standard_library_only(path)
-
-
-FAULTS_HEADER = [
-    "# Fault identifiers, names and advice adapted from Ember & Tide (https://github.com/Ncbudd/ember-tide).",
-    "# Licensed under the PolyForm Noncommercial License 1.0.0: https://polyformproject.org/licenses/noncommercial/1.0.0",
-    "# Required Notice: Copyright (c) 2026 Ncbudd (https://github.com/Ncbudd/ember-tide)",
-]
-
-
-def test_faults_licence_header():
-    lines = FAULTS_PATH.read_text(encoding="utf-8").splitlines()
-    assert lines[:3] == FAULTS_HEADER
-
-
-def test_fault_codes_map_to_faults(faults):
-    assert len(faults.FAULT_CODES) == 16
-    assert len(faults.ZONE_FAULTS) == 2
-    assert len(faults.FAULTS) == 16
-    assert set(faults.FAULT_CODES.values()) <= set(faults.FAULTS)
-    assert faults.ZONE_FAULT_KEY in faults.FAULTS
 
 
 # ── Conditional live entities (REQ-025) ──────────────────────────────────

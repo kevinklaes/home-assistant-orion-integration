@@ -1,6 +1,8 @@
-custom_components/orion_sleep/faults.py contains fault identifiers, names and
-advice adapted from Ember & Tide (https://github.com/Ncbudd/ember-tide),
-licensed under the PolyForm Noncommercial License 1.0.0:
-https://polyformproject.org/licenses/noncommercial/1.0.0
+This project is a fork of home-assistant-orion-integration by Tom Dickman:
+https://github.com/tdickman/home-assistant-orion-integration
 
-Required Notice: Copyright (c) 2026 Ncbudd (https://github.com/Ncbudd/ember-tide)
+This fork's own work is licensed under the GNU General Public License,
+version 3 or any later version (GPL-3.0-or-later). See LICENSE.
+
+The parts that come from the original project, by Tom Dickman, are theirs and
+have no licence yet.

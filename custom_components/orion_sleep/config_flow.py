@@ -39,6 +39,7 @@ from .api import (
     OrionRateLimitError,
 )
 from .const import (
+    API_KEYS_URL,
     AUTH_METHOD_API_KEY,
     CONF_API_KEY,
     CONF_AUTH_METHOD,
@@ -205,7 +206,10 @@ class OrionSleepConfigFlow(ConfigFlow, domain=DOMAIN):
                 )
 
         return self.async_show_form(
-            step_id="user", data_schema=API_KEY_SCHEMA, errors=errors
+            step_id="user",
+            data_schema=API_KEY_SCHEMA,
+            errors=errors,
+            description_placeholders={"api_keys_url": API_KEYS_URL},
         )
 
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
@@ -242,7 +246,10 @@ class OrionSleepConfigFlow(ConfigFlow, domain=DOMAIN):
                 )
 
         return self.async_show_form(
-            step_id="reauth_confirm", data_schema=API_KEY_SCHEMA, errors=errors
+            step_id="reauth_confirm",
+            data_schema=API_KEY_SCHEMA,
+            errors=errors,
+            description_placeholders={"api_keys_url": API_KEYS_URL},
         )
 
 
@@ -357,5 +364,8 @@ class OrionSleepOptionsFlow(OptionsFlow):
                 return self.async_create_entry(data=self._pending_options)
 
         return self.async_show_form(
-            step_id="partner_api_key", data_schema=API_KEY_SCHEMA, errors=errors
+            step_id="partner_api_key",
+            data_schema=API_KEY_SCHEMA,
+            errors=errors,
+            description_placeholders={"api_keys_url": API_KEYS_URL},
         )

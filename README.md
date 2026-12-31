@@ -1,24 +1,26 @@
-# Orion Sleep - Home Assistant Integration
+<h1 align="center">Orion Sleep for Home Assistant</h1>
+<p align="center">
+  <a href="CHANGELOG.md"><img alt="Version" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fkevinklaes%2Fhome-assistant-orion-integration%2Fmain%2Fcustom_components%2Forion_sleep%2Fmanifest.json&amp;query=%24.version&amp;label=version"></a>
+  <a href="https://github.com/hacs/integration"><img alt="HACS: custom repository" src="https://img.shields.io/badge/HACS-Custom-orange"></a>
+  <a href="https://github.com/kevinklaes/home-assistant-orion-integration/actions/workflows/github.yml"><img alt="Build" src="https://img.shields.io/github/actions/workflow/status/kevinklaes/home-assistant-orion-integration/github.yml?branch=main&amp;label=build"></a>
+  <a href="https://github.com/kevinklaes/home-assistant-orion-integration/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/kevinklaes/home-assistant-orion-integration?style=flat"></a>
+  <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
+</p>
+<p align="center"><a href="https://buymeacoffee.com/kevinklaes"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" height="41" alt="Buy me a coffee"></a></p>
 
-[![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
+A custom [Home Assistant](https://www.home-assistant.io/) integration for the **Orion Sleep** smart mattress topper. Control bed temperature, power, quiet mode and LED brightness, follow sleep scores and trends, and manage sleep schedules from your Home Assistant dashboard.
 
-Custom [Home Assistant](https://www.home-assistant.io/) integration for the **Orion Sleep** smart mattress topper. Control bed temperature, power, quiet mode and LED brightness, follow sleep scores and trends, and manage sleep schedules from your Home Assistant dashboard.
+**State:** version 2 uses Orion's official API and has never been checked against a live Orion account; its tests use invented data. It is also not confirmed that Orion's cloud sends the [fault codes](#fault-names) that the integration knows. [Notes and limitations](#notes-and-limitations) has the details.
 
-It uses Orion's official API (`https://api.orionsleep.com/v1`, documented at [docs.orionsleep.com](https://docs.orionsleep.com)) with a personal API key. The official spec is in this repository as [`openapi.json`](openapi.json). See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each release.
+**You need:**
 
-> This is a fork of [tdickman/home-assistant-orion-integration](https://github.com/tdickman/home-assistant-orion-integration), maintained here with additional changes.
+- a personal Orion API key, which you create at [docs.orionsleep.com/api-keys](https://docs.orionsleep.com/api-keys);
+- Home Assistant 2024.11 or later;
+- [HACS](https://hacs.xyz/), unless you install it [by hand](#manual).
 
-## Features
+This is a fork of [tdickman/home-assistant-orion-integration](https://github.com/tdickman/home-assistant-orion-integration), maintained here with additional changes. [`CHANGELOG.md`](CHANGELOG.md) says what changed in each release.
 
-- **Climate control** per side: target temperature and power from the bed's live state, current temperature as measured by the bed.
-- **Switches** for Power (both sides at once), Away Mode, Sleep Schedule and Quiet Mode; **LED Brightness** as a 0–100 number.
-- **Sleep insights** for the latest night: score and HRV per side, total sleep and sleep stages, heart rate, breath rate, restless time, breathing disturbances, consistency and sleep debt, plus weekly and monthly scores.
-- **Schedule** read-outs for tonight (bedtime, wake-up, duration, temperatures) and four temperature-offset sliders (−10…+10, as in the app).
-- **Orion Intelligence**: a count of pending temperature suggestions.
-- **Hub health** (diagnostic): hub online, measured bed temperatures, water fill and, when the bed reports them, topper sensors, Wi-Fi signal, firmware, restarts and faults.
-- **Partner account**: a second person's own API key adds their insights, schedule, away mode and sliders.
-- **Polite polling**: about 3 requests a minute at the default settings, well inside Orion's limit of 120 per minute per account; on a 429 everything waits for `Retry-After`.
-- **Redacted diagnostics**: the download strips keys, ids, names, serial numbers, network details and the time zone of the Orion account.
+The API is at `https://api.orionsleep.com/v1` and documented at [docs.orionsleep.com](https://docs.orionsleep.com). Its official spec is in this repository as [`openapi.json`](openapi.json).
 
 ## Installation
 
@@ -84,6 +86,18 @@ A key reads only its owner's sleep data. To show the other side of the bed, the 
 7. **No more WebSocket:** live data refreshes every live-poll interval (30 s by default) instead of every ~2 s.
 8. Hub-health entities that the bed does not report through the official API are no longer created (see [Hub health](#hub-health-diagnostic)).
 9. Downgrading to 1.x needs the integration removed and added again.
+
+## Features
+
+- **Climate control** per side: target temperature and power from the bed's live state, current temperature as measured by the bed.
+- **Switches** for Power (both sides at once), Away Mode, Sleep Schedule and Quiet Mode; **LED Brightness** as a 0–100 number.
+- **Sleep insights** for the latest night: score and HRV per side, total sleep and sleep stages, heart rate, breath rate, restless time, breathing disturbances, consistency and sleep debt, plus weekly and monthly scores.
+- **Schedule** read-outs for tonight (bedtime, wake-up, duration, temperatures) and four temperature-offset sliders (−10…+10, as in the app).
+- **Orion Intelligence**: a count of pending temperature suggestions.
+- **Hub health** (diagnostic): hub online, measured bed temperatures, water fill and, when the bed reports them, topper sensors, Wi-Fi signal, firmware, restarts and faults.
+- **Partner account**: a second person's own API key adds their insights, schedule, away mode and sliders.
+- **Polite polling**: about 3 requests a minute at the default settings, well inside Orion's limit of 120 per minute per account; on a 429 everything waits for `Retry-After`.
+- **Redacted diagnostics**: the download strips keys, ids, names, serial numbers, network details and the time zone of the Orion account.
 
 ## Entities
 
@@ -171,30 +185,31 @@ The Error Codes and Problem sensors and the Problem binary sensor turn known hub
 
 | Code | Name | Advice |
 |---|---|---|
-| `PUMP_OFF_TEC_ON` | Water isn't flowing | Check the water level and that the hoses aren't kinked. |
-| `FAN_OFF_TEC_ON` | Fan isn't running | Check the hub's vents aren't blocked. |
-| `PUMP_CURRENT` | Water pump is straining | Check the water level and that the hoses aren't kinked. |
-| `FAN_RPM_OUT_OF_RANGE` | Fan speed out of range | Check the hub's vents aren't blocked. |
-| `NTC_MIN_TEMP_CUTOFF` | Pad reached its low limit | It protects itself and should carry on by itself. If it keeps happening, restart the hub. |
-| `NTC_MAX_TEMP_CUTOFF` | Pad reached its high limit | It cooled itself down. If it doesn't carry on, restart the hub. |
-| `CB_MAX_TEMP_CUTOFF` | Hub is running hot | Check the vents are clear and there's some space around the hub. |
-| `ANGLE_Z_OUT_OF_RANGE` | Hub isn't level | Check the hub is upright and on a flat surface. |
-| `NO_IB_VERSION` | Light panel isn't answering | Restarting the hub may clear it. |
-| `IB_COMM_NOT_OK` | Light panel isn't answering | Restarting the hub may clear it. |
-| `FLASH_NOT_OK` | Hub memory check failed | Restart the hub. If it comes back, contact the maker. |
-| `ACCEL_NOT_OK` | Tilt sensor isn't answering | Restarting the hub may clear it. |
-| `ADC_NOT_OK` | Temperature readings look unreliable | Restarting the hub may clear it. |
-| `AMBIENT_SENSOR_NOT_OK` | Room sensor isn't answering | Room humidity may be missing. Restarting the hub may clear it. |
-| `MANUAL_ERROR_COMMAND` | Hub was put in an error state | Restart the hub to clear it. |
-| `PTC_FAULT_DETECTED` | Power protection reported a fault | Switch the bed off and on at the wall. If it comes back, contact the maker. |
-| `RTEC_FAULT_DETECTED` | Heating and cooling fault (right side) | Restart the hub. If it comes back, contact the maker. |
-| `LTEC_FAULT_DETECTED` | Heating and cooling fault (left side) | Restart the hub. If it comes back, contact the maker. |
+| `PUMP_OFF_TEC_ON` | Heating/cooling on without the pump | Switch the bed off, so that it doesn't heat or cool while the water stands still. Then look at the water and the hoses. |
+| `FAN_OFF_TEC_ON` | Heating/cooling on without the fan | Switch the bed off and clear anything that covers the hub's vents before you use it again. |
+| `PUMP_CURRENT` | Unexpected pump current | Top up the water if it is low and straighten any bent hose. Ask Orion for help if the pump keeps reporting this. |
+| `FAN_RPM_OUT_OF_RANGE` | Fan too fast or too slow | Take bedding and dust away from the vents, then restart the hub. |
+| `NTC_MIN_TEMP_CUTOFF` | Low temperature cut-off | Leave the bed alone for a while, then restart the hub. Contact Orion if this happens repeatedly. |
+| `NTC_MAX_TEMP_CUTOFF` | High temperature cut-off | Switch the bed off and let it cool down. Look at the water before the next use, and contact Orion if it happens again. |
+| `CB_MAX_TEMP_CUTOFF` | Control board too hot | Switch the bed off until the hub has cooled down. Bedding or furniture against the vents keeps the heat in. |
+| `ANGLE_Z_OUT_OF_RANGE` | Hub is tilted | Move the hub to a level spot where it doesn't lean to any side. |
+| `NO_IB_VERSION` | Panel board version unreadable | Restart the hub, and contact Orion if the version still can't be read. |
+| `IB_COMM_NOT_OK` | No contact with the panel board | Restart the hub, and contact Orion if its two boards still don't talk to each other. |
+| `FLASH_NOT_OK` | Flash storage fault | Restart the hub once. If the storage fault stays, only Orion can help. |
+| `ACCEL_NOT_OK` | Tilt sensor fault | Restart the hub, and contact Orion if the tilt sensor still reports a fault. |
+| `ADC_NOT_OK` | Temperature converter fault | Don't rely on the temperatures shown. Switch the bed off and restart the hub; if the code stays, leave the bed off and contact Orion. |
+| `AMBIENT_SENSOR_NOT_OK` | Room sensor fault | Restart the hub, and contact Orion if the room sensor still reports a fault. |
+| `MANUAL_ERROR_COMMAND` | Error raised by a command | A command told the hub to report an error, so nothing needs to be broken. A restart ends it. |
+| `PTC_FAULT_DETECTED` | PTC protection fault | Switch the bed off, pull the hub's plug and ask Orion before you use it again. |
+| `RTEC_FAULT_DETECTED` | Right heating/cooling module faulty | Switch the bed off and restart the hub. If the fault is still there, tell Orion that it is the right module. |
+| `LTEC_FAULT_DETECTED` | Left heating/cooling module faulty | Switch the bed off and restart the hub. If the fault is still there, tell Orion that it is the left module. |
 
-- The generic keys behind these names (for example `water_flow`, `zone_fault`) also match, and matching ignores letter case and surrounding spaces.
-- A code that is not in the table is shown raw, as sent, with the generic advice "Restart the hub. If it comes back, contact the maker."
+- Matching ignores letter case and surrounding spaces.
+- A code that is not in the table is shown raw, as sent, with the general advice "This integration doesn't know this code. Restart the hub, and give the code to Orion if it shows up again."
 - The left/right side is the hub's own wording; it is not mapped to `zone_a`/`zone_b`.
 - **Not live-verified.** These identifiers come from the hub's local protocol. The cloud's `status.safety.error_codes` has never been seen non-empty, so it is not confirmed that the cloud sends the same identifiers.
-- The names and advice are adapted from [Ember & Tide](https://github.com/Ncbudd/ember-tide) under the PolyForm Noncommercial License 1.0.0; see [`NOTICE`](NOTICE).
+
+Thanks to [Ember & Tide](https://github.com/Ncbudd/ember-tide) for documenting the fault identifiers.
 
 ## Troubleshooting
 
@@ -231,19 +246,14 @@ Each run makes five requests plus one per bed, out of your 120 a minute.
 - Temperature offsets use a built-in table; the app's per-bed table is not in the official API, so offsets may differ slightly from the app.
 - Thermal relief, timeline events, session ratings, zone split/swap, one-night schedule overrides and acting on Orion Intelligence suggestions are in the official API but not in the integration yet.
 
-## Specs
+## Contributing
 
-- [`openspec/specs/`](openspec/specs/) says what the integration does today, one
-  `<area>/spec.md` per area.
-- A PR that changes behaviour adds `openspec/changes/<name>/` (a proposal, the
-  spec changes and a task list) and archives it with the pinned OpenSpec before
-  merging. CI's `specs` job checks this.
-- `scripts/check-specs.sh` runs the same check locally. It needs Node 22.20.0 or
-  later and installs OpenSpec into `bin/`.
-- CI, docs and dependency changes need no spec.
+Bug reports and pull requests are welcome: [`CONTRIBUTING.md`](CONTRIBUTING.md) says how. Report a security problem in private, as [`SECURITY.md`](SECURITY.md) describes.
 
 ## License
 
-`custom_components/orion_sleep/faults.py` contains fault names and advice adapted from [Ember & Tide](https://github.com/Ncbudd/ember-tide) and is under the [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0); see [`NOTICE`](NOTICE) for the Required Notice.
+This fork's own work is licensed under the GNU General Public License, version 3 or any later version (GPL-3.0-or-later): see [`LICENSE`](LICENSE).
+
+The parts that come from the [original project](https://github.com/tdickman/home-assistant-orion-integration), by Tom Dickman, are theirs and have no licence yet. [`NOTICE`](NOTICE) says the same.
 
 This project is not affiliated with or endorsed by Orion Longevity Inc.

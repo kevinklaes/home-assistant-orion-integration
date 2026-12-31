@@ -2,5 +2,17 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "local>kevinklaes/shared-actions//renovate/grouped"
+  ],
+  "packageRules": [
+    {
+      "description": [
+        "Nothing is merged by Renovate, whatever the shared rules say. The maintainer checks an update, commits it and merges it by fast-forward, so that every commit in this public repository has the maintainer as its author. Keep this rule last: the last matching rule wins.",
+        "The shared rules are the preset in 'extends' above. It is in a private repository, so it can't be read from outside."
+      ],
+      "matchPackageNames": [
+        "*"
+      ],
+      "automerge": false
+    }
   ]
 }

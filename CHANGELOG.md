@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 2.0.1
 
+- The names and advice for the hub's fault codes are new. An automation that
+  compares the text of the Problem or Error Codes entity, including the names
+  and advice in their attributes, needs the new text. The codes themselves
+  don't change.
+- This fork's own work is now licensed under GPL-3.0-or-later. The parts that
+  come from the original project, by Tom Dickman, are theirs and have no licence
+  yet. See `LICENSE` and `NOTICE`.
 - The Problem binary sensor is unknown, not "no problem", when the bed reports
   nothing about safety. An automation on Problem can now see `unknown`.
 - Redact more fields in the diagnostics download.

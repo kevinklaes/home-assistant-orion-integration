@@ -1,0 +1,83 @@
+name: Build
+
+# The build on GitHub, for the badge in the README and for pull requests that
+# are opened there: the lint and unit tests of ci.yml, and the checks of Home
+# Assistant (hassfest) and HACS.
+#
+# On the maintainer's own server these jobs are skipped. They still need a
+# runner there to say so, hence CI_RUNS_ON; the variable isn't set on GitHub.
+#
+# ci.yml is for that server only: it needs a private repository.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: github-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    name: Tests
+    if: ${{ github.server_url == 'https://github.com' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.13"
+          enable-cache: false
+      - run: uv sync --locked
+      # The lint-command of ci.yml.
+      - name: Lint
+        run: |
+          uv run python -c "import json; json.load(open('custom_components/orion_sleep/manifest.json')); json.load(open('hacs.json'))"
+          uv run python -m py_compile custom_components/orion_sleep/*.py
+          uv run python -c "import orion_info"
+      - run: uv run pytest
+
+  # The actions of the next two jobs are pinned, but each one runs a container
+  # image by a moving tag (hassfest: latest, HACS: main). So the checks can
+  # change, and fail, without a change here.
+  hassfest:
+    name: hassfest
+    if: ${{ github.server_url == 'https://github.com' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: home-assistant/actions/hassfest@07f46fd2e19967768b5fd3000f91f857452b767c # 2026.11.0
+
+  hacs:
+    name: HACS
+    if: ${{ github.server_url == 'https://github.com' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # It reads the repository through GitHub's API, so there is no checkout.
+      # No check is switched off.
+      - uses: hacs/action@d556e736723344f83838d08488c983a15381059a # 22.5.0
+        with:
+          category: integration
+          # A comment on the pull request would need write access.
+          comment: false
