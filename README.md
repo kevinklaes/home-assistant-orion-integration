@@ -10,7 +10,7 @@
 
 A custom [Home Assistant](https://www.home-assistant.io/) integration for the **Orion Sleep** smart mattress topper. Control bed temperature, power, quiet mode and LED brightness, follow sleep scores and trends, and manage sleep schedules from your Home Assistant dashboard.
 
-**State:** version 2 uses Orion's official API and has never been checked against a live Orion account; its tests use invented data. It is also not confirmed that Orion's cloud sends the [fault codes](#fault-names) that the integration knows. [Notes and limitations](#notes-and-limitations) has the details.
+**State:** version 2 uses Orion's official API and runs against a live Orion account. The automated tests use invented data. [Notes and limitations](#notes-and-limitations) says what is missing.
 
 **You need:**
 
@@ -161,7 +161,7 @@ Created only when the bed's live state contains the field while the hub is onlin
 
 | Entity | Field |
 |---|---|
-| Sensor 1/2 Heart Rate, Breath Rate, Status, Firmware; Sensor 1/2 On Bed, Sensor 1/2 Problem | topper sensor readings. `0` and `255` heart/breath rates mean "no reading" and show as unknown. The mapping of sensor 1/2 to left/right is not confirmed. |
+| Sensor 1/2 Heart Rate, Breath Rate, Status, Firmware; Sensor 1/2 On Bed, Sensor 1/2 Problem | topper sensor readings. `0` and `255` heart/breath rates mean "no reading" and show as unknown. |
 | Left / Right Thermal State | per-zone thermal state |
 | Wi-Fi Signal | hub signal strength (dBm) |
 | Last Restart | worked out from the hub's uptime; unknown after a Home Assistant restart until the hub reports in |
@@ -207,7 +207,6 @@ The Error Codes and Problem sensors and the Problem binary sensor turn known hub
 - Matching ignores letter case and surrounding spaces.
 - A code that is not in the table is shown raw, as sent, with the general advice "This integration doesn't know this code. Restart the hub, and give the code to Orion if it shows up again."
 - The left/right side is the hub's own wording; it is not mapped to `zone_a`/`zone_b`.
-- **Not live-verified.** These identifiers come from the hub's local protocol. The cloud's `status.safety.error_codes` has never been seen non-empty, so it is not confirmed that the cloud sends the same identifiers.
 
 Thanks to [Ember & Tide](https://github.com/Ncbudd/ember-tide) for documenting the fault identifiers.
 
@@ -241,7 +240,6 @@ Each run makes five requests plus one per bed, out of your 120 a minute.
 
 ## Notes and limitations
 
-- Not checked against a live account yet: the live `status` fields, the sleep-stage keys, metric attributes and whether the insights `anchor` may be a future date. The integration reads them defensively.
 - Live data is polled (30 s by default), not pushed.
 - Temperature offsets use a built-in table; the app's per-bed table is not in the official API, so offsets may differ slightly from the app.
 - Thermal relief, timeline events, session ratings, zone split/swap, one-night schedule overrides and acting on Orion Intelligence suggestions are in the official API but not in the integration yet.

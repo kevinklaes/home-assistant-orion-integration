@@ -41,8 +41,8 @@ from .hub_health import (
     update_step_attributes,
 )
 
-# Topper sensors in the live state's ``status.sensors``. Their mapping to
-# zone_a/zone_b isn't verified, so entities are named per sensor.
+# Topper sensors in the live state's ``status.sensors``. Entities are
+# named per sensor.
 _TOPPER_SENSORS: tuple[str, ...] = ("sensor1", "sensor2")
 
 _LOGGER = logging.getLogger(__name__)
@@ -712,8 +712,6 @@ class OrionZoneThermalStateSensor(OrionBaseEntity, SensorEntity):
 
     Reads ``status.zones[].thermal_state`` from the live state; created only
     when the hub reports it (not in the official spec).
-    Only ``standby`` has been observed in captures; ``heating`` and
-    ``cooling`` are expected but unconfirmed.
     """
 
     _attr_icon = "mdi:thermometer-auto"

@@ -10,7 +10,7 @@ the logic.
 Where the official spec documents a field only in prose (the sleep-stage
 values inside ``metrics.sleep_duration``, the sub-fields of the live
 ``status`` block), the parser reads it defensively and the field is listed as
-"documented in prose, shape unverified" in AGENTS.md.
+"documented in prose" in AGENTS.md.
 
 Standard library only, no relative imports: the tests load this file by path.
 """

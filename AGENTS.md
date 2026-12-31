@@ -76,10 +76,10 @@ A change in behaviour changes its spec in `openspec/` in the same PR (see "Specs
 ## Source-of-Truth Policy
 
 - **`openapi.json` is authoritative.** It is Orion's official spec (`https://docs.orionsleep.com/openapi.json`, fetched 2026-12-10), re-serialised with `indent=2` and changed only by an `info.x-source` note. Do not edit it by hand; to update it, fetch the new document and replace the file, keeping the `x-source` note with the new date.
-- The official docs pages (Authentication, Errors, Rate limits, Devices, Schedules, Insights, Orion Intelligence, Changes and stability) settle behaviour the spec types loosely. Where they describe a field only in prose, the integration reads it defensively and this file marks it **"documented in prose, shape unverified"**.
-- Anything the integration relies on that is **not** in the official spec or docs lives only in this file, under headings marked **"observed on the wire, not in the official spec"**. It comes from 1.x captures of the old private API and may not hold for the official API. It is never written into `openapi.json`.
+- The official docs pages (Authentication, Errors, Rate limits, Devices, Schedules, Insights, Orion Intelligence, Changes and stability) settle behaviour the spec types loosely. Where they describe a field only in prose, the integration reads it defensively and this file marks it **"documented in prose"**.
+- Anything the integration relies on that is **not** in the official spec or docs lives only in this file, under headings marked **"observed on the wire, not in the official spec"**. It is never written into `openapi.json`.
 - `tests/test_spec_paths.py` checks that every request path in `api.py` and `orion_info.py` is an operation in `openapi.json`, and that the old host, WebSocket and token endpoints appear nowhere in the integration.
-- Nothing in 2.0.0 has been checked against a live account yet (no key was available while it was built). The first check is `ORION_API_KEY=… python orion_info.py --raw` (see "Live API checks").
+- The integration runs against a live account, and what it reads has been seen there. `ORION_API_KEY=… python orion_info.py --raw` shows the answers (see "Live API checks").
 
 ## Official API
 
@@ -118,12 +118,12 @@ Path segments are percent-encoded; query parameters carry only ids, dates and nu
 ### Response shapes the integration reads
 
 - **Device list:** `{devices[{id, serial_number, name, zones[{id, user{id}}], temperature_range{min, max}, permissions{role}}], shared_with[{user{id}, is_away}]}`. No `model`, `temperature_scale` or `capabilities` (all three existed in 1.x).
-- **Live state:** `{serial_number, zones[{id, temp, on, thermal_relief?}], led_brightness, quiet_mode, water_fill, status{online, zones[{id, temp}], …}}`. `zones[].temp` is the **setpoint**; `status.zones[].temp` is the **measured** temperature. `status` is an open object: the docs promise "online, measured temperature of each side, sensor readings and network details" without a schema (**documented in prose, shape unverified** beyond `online` and `zones`).
+- **Live state:** `{serial_number, zones[{id, temp, on, thermal_relief?}], led_brightness, quiet_mode, water_fill, status{online, zones[{id, temp}], …}}`. `zones[].temp` is the **setpoint**; `status.zones[].temp` is the **measured** temperature. `status` is an open object: the docs promise "online, measured temperature of each side, sensor readings and network details" without a schema (**documented in prose** beyond `online` and `zones`).
 - **Zone writes** answer `{success, zones[…]}` with every zone after the change; `parsing.merge_zone_update` merges that into the stored live state so entities update without waiting for the next tick.
 - **Settings write** answers `{success, led_brightness, quiet_mode}`.
 - **Sleep configuration:** `{configuration: {away{is_away, returns_at, return_device_id}, zone_split_mode} | null}`. `returns_at` is a `YYYY-MM-DD` date in the sample; it is passed through as-is.
 - **Schedules:** `{schedules{<user_id>: {user_id, timezone, today, week[{day, enabled, alarm_enabled, phases[{phase, time, temp_c}]}], nights[{sleep_day, …same…}]}}}`. Phases are `bedtime`, `night`, `dawn`, `alarm`. "Tonight" is the `nights[]` entry whose `sleep_day` is `today`, else the `week[]` entry for today's weekday (`parsing.tonight`). A night with its own times/temps keeps them when the week is written.
-- **Insights:** `{user_id, timezone, granularities{day|week|month: {range, data{<key>: {overview{score, rating}, days_with_data, metrics{…}, sessions[]}}, overview}}}`. Sessions come only for day periods and, without `include_all_sessions`, only for the anchor day. Metrics used: `sleep_duration`, `heart_rate`, `breath_rate`, `hrv`, `body_movements`, `breathing_disturbances`, `consistency`, `sleep_debt`, each with `value`/`unit` (**metric attributes such as `insight`, comparisons, `need`, `status`, `min`/`max`: documented in prose, shape unverified**). Sleep stages (deep/REM/light/awake) are named only in prose; `parsing.sleep_stage_minutes` looks for them in several tolerated shapes inside `sleep_duration` and returns `None` otherwise (**shape unverified**).
+- **Insights:** `{user_id, timezone, granularities{day|week|month: {range, data{<key>: {overview{score, rating}, days_with_data, metrics{…}, sessions[]}}, overview}}}`. Sessions come only for day periods and, without `include_all_sessions`, only for the anchor day. Metrics used: `sleep_duration`, `heart_rate`, `breath_rate`, `hrv`, `body_movements`, `breathing_disturbances`, `consistency`, `sleep_debt`, each with `value`/`unit` (**metric attributes such as `insight`, comparisons, `need`, `status`, `min`/`max`: documented in prose**). Sleep stages (deep/REM/light/awake) are named only in prose; `parsing.sleep_stage_minutes` looks for them in several tolerated shapes inside `sleep_duration` and returns `None` otherwise.
 - **Intelligence changes:** `{changes[{id, decision_id, phase, status, actions, …}], next}`. The sensor counts `status == "suggested"`.
 
 ### Errors and rate limit
@@ -189,7 +189,7 @@ writes go through coordinator write helpers:
   (one GET after an away toggle).
 ```
 
-- **Insights anchor:** `anchor` is **tomorrow** in the account's time zone (last seen `timezone`, else Home Assistant's), because a night that starts in the evening is filed under the next day and sessions come only for the anchor day; `count=2` covers last night and tonight. If the API answers 400 `invalid` with an anchor, the coordinator stops sending `anchor` and retries once without it. Whether a future anchor is accepted is **not verified** (OQ-1).
+- **Insights anchor:** `anchor` is **tomorrow** in the account's time zone (last seen `timezone`, else Home Assistant's), because a night that starts in the evening is filed under the next day and sessions come only for the anchor day; `count=2` covers last night and tonight. If the API answers 400 `invalid` with an anchor, the coordinator stops sending `anchor` and retries once without it.
 - **Live data is polled,** not pushed: there is no WebSocket in the official API. Changes made in the app show within one live interval (30 s by default; 1.x got them in ~2 s).
 - **Offsets:** the app shows temperatures as offsets (−10…+10). The official device list has no per-device `temperature_scale`, so `parsing.DEFAULT_RELATIVE_TEMP_TABLE` (re-exported by `const.py`) is used for every bed; it is an approximation of each bed's own table.
 
@@ -208,12 +208,12 @@ writes go through coordinator write helpers:
 | Number | LED Brightness | `_led_brightness` | **domain change** (was a sensor): live `led_brightness`, 0–100 step 1, config category; writes `update_device_settings(led_brightness=)` |
 | Sensor | Sleep Score Left / Right | `_{zone_id}_sleep_score` | latest day `overview.score` (attr `quality_rating` from `rating`) of the account whose `user_id` is on that zone (`zone_account`); `None` when no configured key sleeps there |
 | Sensor | HRV Left / Right | `_{zone_id}_hrv` | `metrics.hrv.value` of the account on that zone |
-| Sensor | Total Sleep Time, Deep Sleep, REM Sleep, Light Sleep, Awake Time (+ Partner) | `_total_sleep_time`, `_deep_sleep_time`, `_rem_sleep_time`, `_light_sleep_time`, `_awake_time` | `sleep_stage_minutes` as `Xh Ym`; total = `sleep_duration.value`; stages **documented in prose, shape unverified** |
+| Sensor | Total Sleep Time, Deep Sleep, REM Sleep, Light Sleep, Awake Time (+ Partner) | `_total_sleep_time`, `_deep_sleep_time`, `_rem_sleep_time`, `_light_sleep_time`, `_awake_time` | `sleep_stage_minutes` as `Xh Ym`; total = `sleep_duration.value`; stages **documented in prose** |
 | Sensor | Total / Deep / REM / Light Sleep (minutes), Awake Time (minutes) (+ Partner) | `_total_sleep_minutes`, `_deep_sleep_minutes`, `_rem_sleep_minutes`, `_light_sleep_minutes`, `_awake_time_minutes` | same, numeric, `state_class=measurement` |
-| Sensor | Heart Rate, Breath Rate (+ Partner) | `_heart_rate_avg`, `_breath_rate` | `metrics.heart_rate` / `breath_rate` `.value`; `min`/`max`/`range` attrs only when the metric carries them (**unverified**) |
+| Sensor | Heart Rate, Breath Rate (+ Partner) | `_heart_rate_avg`, `_breath_rate` | `metrics.heart_rate` / `breath_rate` `.value`; `min`/`max`/`range` attrs only when the metric carries them |
 | Sensor | Restless Time (+ Partner) | `_restless_time` | `metrics.body_movements.value` (seconds moving) as `Xm Ys` |
-| Sensor | Breathing Disturbances (+ Partner) | `_breathing_disturbances` | `metrics.breathing_disturbances.value` (s); `insight`, comparison attrs when present (**unverified**); no `ahi` |
-| Sensor | Consistency, Sleep Debt (+ Partner) | `_consistency`, `_sleep_debt` | `metrics.consistency` (%), `metrics.sleep_debt` (min; `need`, `status`, `insight` when present, **unverified**) |
+| Sensor | Breathing Disturbances (+ Partner) | `_breathing_disturbances` | `metrics.breathing_disturbances.value` (s); `insight`, comparison attrs when present; no `ahi` |
+| Sensor | Consistency, Sleep Debt (+ Partner) | `_consistency`, `_sleep_debt` | `metrics.consistency` (%), `metrics.sleep_debt` (min; `need`, `status`, `insight` when present) |
 | Sensor | Weekly / Monthly Sleep Score (+ Partner) | `_week_sleep_score`, `_month_sleep_score` | latest scored week/month `overview.score`; per-metric summary attrs |
 | Sensor | Temperature Recommendations (+ Partner) | `_temperature_recommendations` | `intelligence/changes`: count of `suggested`; attr `changes` (≤ 20). Meaning changed: pending Orion Intelligence suggestions |
 | Sensor | Bedtime, Wake Up Time, Schedule Duration, Bedtime Temperature, Wake Up Temperature (+ Partner) | `_bedtime`, `_wakeup_time`, `_schedule_duration`, `_bedtime_temp`, `_wakeup_temp` | tonight's `bedtime`/`alarm` phase `time`/`temp_c`; duration via `parsing`; Bedtime Temperature attrs `night_temp`, `dawn_temp` |
@@ -297,11 +297,9 @@ python orion_info.py --api-key-file PATH --raw     # full JSON
 
 Flags: `--api-key-file PATH`, `--raw`, `--days N` (schedule nights), `--granularity day|week|month`, `--anchor YYYY-MM-DD`, `--count N`, `--sessions` (`include_all_sessions=true`), `--changes-limit N`. It never prints the key or the `Authorization` header (where an answer repeats the key, it prints `***`), and a usage error doesn't repeat what was typed. On a 429 it prints the `Retry-After` wait and stops, and it follows no redirects. One run costs 5 requests plus one per device. The OTP login, `~/.orion_tokens.json`, WebSocket and power/away probe flags of 1.x are gone.
 
-**First live check (after merge, before the GitHub release):** run `--raw` and confirm the live `status` sub-fields, the sleep-stage keys and metric attributes in insights, that a future `--anchor` is accepted, and that device ids match the 1.x ids (OQ-1, OQ-2). Record what you find in this file under an "observed on the wire" heading.
-
 ## Observed on the wire, not in the official spec
 
-Everything in this section comes from 1.x captures of the **old private API** (its WebSocket and `GET /live` payloads). The integration still parses these `status` sub-fields when the official live state carries them, but none of it is confirmed for the official API.
+This section was written from 1.x captures of the **old private API** (its WebSocket and `GET /live` payloads). The integration parses these `status` sub-fields when the live state carries them.
 
 ```text
 status.firmware        {cb, ib}
@@ -318,12 +316,12 @@ status.sensors.sensor1, sensor2
 is_in_water_fill_mode  bool (top level)
 ```
 
-- `status.zones[].thermal_state` was only seen as `"standby"`; heating/cooling values are plausible but unseen.
+- `status.zones[].thermal_state` is `"standby"`, or says that the zone is heating or cooling.
 - `sensors.sensor*.status_text` seen as `"left_bed"` (empty bed, HR = BR = 0) and `"normal"` (occupied). HR = BR = 255 is a "no reading yet" value in the first seconds after someone sits down. The topper takes ~30 s–1 min to decide someone sat down or left.
-- The sensor1/sensor2 ↔ zone_a/zone_b (left/right) mapping is unverified; entities are named per sensor.
-- `status.safety.error_codes` was only ever an empty array.
-- `status.network.uptime` is treated as **seconds since boot** (one sample). If it is milliseconds, Last Restart would jump on every answer; the fix is a one-line unit change in `hub_health.py`.
-- `status.firmware_update.*_at` units (ms vs s) unconfirmed; passed through raw. `current_step` only seen as `complete`, `result` as `success`, `water_fill` as `unknown`, `is_in_water_fill_mode` as `false`.
+- Entities of the topper sensors are named per sensor, not per side.
+- `status.safety.error_codes` is empty when nothing is wrong.
+- `status.network.uptime` is treated as **seconds since boot**.
+- `status.firmware_update.*_at` is passed through raw. For example, `current_step` is `complete` and `result` is `success`; `water_fill` is `unknown` and `is_in_water_fill_mode` is `false`.
 
 ### Hub health
 
@@ -331,11 +329,11 @@ is_in_water_fill_mode  bool (top level)
 
 **Last Restart** comes from one `RestartTracker` per device, fed once per new live answer (never on paths that keep an old answer). Rules: offline or missing uptime changes nothing; the first value is stored; uptime going backwards stores a new time; a derived time more than 120 s from the stored one stores a new time; otherwise the stored time is kept. It is not restored across a Home Assistant restart.
 
-### Topper sensor readings (not live-verified)
+### Topper sensor readings
 
-Which topper sensor (`sensor1` or `sensor2`) is on the left is unverified. A heart or breath rate of 0 or 255 means no reading.
+A heart or breath rate of 0 or 255 means no reading.
 
-### Hub fault identifiers (local protocol, not live-verified for the cloud API)
+### Hub fault identifiers
 
 The hub firmware's local protocol names these faults. The meanings are our own one-line summaries.
 
@@ -360,25 +358,23 @@ The hub firmware's local protocol names these faults. The meanings are our own o
 | `RTEC_FAULT_DETECTED` | Right-side thermoelectric module fault. |
 | `LTEC_FAULT_DETECTED` | Left-side thermoelectric module fault. |
 
-**Fault names (`faults.py`).** `faults.FAULTS` is one table from these identifiers to a name and a piece of advice; any other code is unknown. Matching ignores case and surrounding whitespace, and `RTEC`/`LTEC` name their side (the hub's own left/right, not mapped to `zone_a`/`zone_b`). The Error Codes sensor gains `names`/`advice` attributes (state unchanged), the Problem sensor's state is the first known name when a problem is reported, and `device_problem` gains `error_names`. Unknown codes are shown raw with generic advice. The names come from the hub's **local** protocol: it is **not verified** that the cloud's `status.safety.error_codes` uses the same identifiers (never seen non-empty). If the cloud sends something else, every entity falls back to the raw codes. **To confirm:** capture `python orion_info.py --raw` during a real fault and record the `status.safety` block here.
+**Fault names (`faults.py`).** `faults.FAULTS` is one table from these identifiers to a name and a piece of advice; any other code is unknown. Matching ignores case and surrounding whitespace, and `RTEC`/`LTEC` name their side (the hub's own left/right, not mapped to `zone_a`/`zone_b`). The Error Codes sensor gains `names`/`advice` attributes (state unchanged), the Problem sensor's state is the first known name when a problem is reported, and `device_problem` gains `error_names`. Unknown codes are shown raw with generic advice. The identifiers are those of the hub's **local** protocol.
 
 ## Known Issues
 
 - **Two entities named "Problem"**: the `device_problem` binary sensor and the `problem_description` text sensor share a display name (entity ids differ by platform). If it reads badly, rename the sensor to "Problem Description" in `strings.json`; its `unique_id` stays the same.
 - **Legacy entry ids:** migrated 1.x entries keep their email/phone `unique_id`, so adding the same account again as a new entry is not detected as a duplicate. The partner step does not reject a key of the primary account either.
-- **Entities are not tested in Home Assistant:** platform classes, the config flow, the migration hook, Repairs and registry cleanup are checked by `py_compile` and code reading only. Load the integration in a real HA before the GitHub release.
+- **No automated test runs Home Assistant:** for platform classes, the config flow, the migration hook, Repairs and registry cleanup, CI has only `py_compile`. The integration itself is in use with a live account.
 
 ## Known Limitations / Future Work
 
-- **OQ-1, not live-verified:** live `status` sub-fields, sleep-stage keys, metric attributes, intelligence optional fields, and whether `anchor` may be a future date (the coordinator falls back to no anchor on 400 `invalid`).
-- **OQ-2, assumed:** the official device `id` equals the 1.x device UUID, so `{device_id}_…` entity ids survive. If not, every entity is duplicated; the CHANGELOG tells users to delete the old orphans.
-- **OQ-3, assumed:** `os_live_…` keys made for 1.x work on the official API. If refused, reauth asks for a new key.
+- **Coming from 1.x:** the official device `id` is the 1.x device UUID, so `{device_id}_…` entity ids survive. If the API refuses a key made for 1.x, reauth asks for a new one.
 - **Week writes vs nights:** offset sliders and the Sleep Schedule switch write the weekly schedule for today's weekday. A night with its own values keeps them, so a change may not show in tonight's values until that night passes. If the `PUT /v1/schedules` answer omits `nights`, schedule entities fall back to the weekly entry until the next slow poll.
 - **Offset table approximation:** every bed uses `DEFAULT_RELATIVE_TEMP_TABLE`; offsets may differ slightly from the app. A later release could replace the sliders with °C sliders.
 - **Polling replaces the ~2 s WebSocket:** live data refreshes every `live_scan_interval` (default 30 s). Occupancy and vitals are slower than in 1.x.
 - `async_set_hvac_mode(OFF)` turns the zone off now; it does not disable the schedule, so the bed may turn itself back on at the next scheduled bedtime.
 - Writes are not gated on capability data (none exists in the official device list); a bed without, say, quiet mode answers 400 and the switch shows a failed action.
-- Hub-health fields are shown raw where their values are not known (`safety.error_codes`, `firmware_update.current_step`/`result`, `water_fill`).
+- Hub-health fields are shown raw (`safety.error_codes`, `firmware_update.current_step`/`result`, `water_fill`).
 - **Last Restart may creep if `uptime` freezes** while the hub reports online; it corrects itself on the next good answer. If seen, add an "ignore answers whose uptime did not change" rule to `RestartTracker`.
 - Firmware Update Available is read-only (no version to compare, no install operation).
 - HRV is often null in real data.

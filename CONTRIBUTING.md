@@ -70,8 +70,8 @@ The entities, the setup dialog and the upgrade from 1.x aren't run by any test,
 because that takes Home Assistant itself. If you change them, try them in a Home
 Assistant of your own, or say that you couldn't.
 
-[AGENTS.md](AGENTS.md) describes the code: the files, the API operations it uses,
-where each entity gets its value, and what isn't confirmed yet.
+[AGENTS.md](AGENTS.md) describes the code: the files, the API operations it uses, and
+where each entity gets its value.
 
 ## Specs
 

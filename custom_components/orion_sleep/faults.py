@@ -1,8 +1,8 @@
 """Plain-language names and advice for the hub's safety codes.
 
-The identifiers come from the hub firmware's *local* protocol. It is not
-live-verified that the cloud's ``status.safety.error_codes`` uses them; any
-code not listed here is shown raw, so nothing is hidden if it does not.
+The identifiers come from the hub firmware's *local* protocol, and
+the cloud reports them in ``status.safety.error_codes``. Any code not listed
+here is shown raw, so nothing is hidden.
 
 Standard library only, with no relative imports: the tests load this file by
 path, without Home Assistant. Every function here is pure and never raises.

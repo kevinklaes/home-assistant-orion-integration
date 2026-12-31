@@ -32,8 +32,8 @@ _LOGGER = logging.getLogger(__name__)
 
 
 # Topper sensors in the live state's ``status.sensors`` (not in the official
-# spec; created only when reported). Mapping to zone_a/zone_b isn't verified,
-# so entities use the raw names and users build their own side mapping.
+# spec; created only when reported). Entities use the raw
+# names, so users build their own side mapping.
 _TOPPER_SENSORS: tuple[str, ...] = ("sensor1", "sensor2")
 
 
@@ -136,9 +136,8 @@ class OrionSensorOnBedBinarySensor(OrionBaseEntity, BinarySensorEntity):
     roughly 30 s to 1 minute.
 
     The two sensors (``sensor1`` / ``sensor2``) correspond to the two
-    measurement pads in the topper. Their mapping to ``zone_a`` /
-    ``zone_b`` has not been verified against a split-occupancy capture,
-    so entities are named per sensor rather than per side.
+    measurement pads in the topper. Entities are named per sensor rather
+    than per side.
     """
 
     _attr_device_class = BinarySensorDeviceClass.OCCUPANCY
