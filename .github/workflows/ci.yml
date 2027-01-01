@@ -7,6 +7,12 @@ on:
   push:
     branches: [main]
 
+# A newer run of a pull request cancels its older one. Runs on main are never
+# cancelled and don't wait for each other.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-{0}', github.ref) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   python-ci:
     permissions:
